@@ -3,11 +3,20 @@
 
 set -euo pipefail
 
+THEROCK_ROOT="${THEROCK_ROOT:-/home/usuario/code/therock2}"
+export PATH=$THEROCK_ROOT/bin:$PATH
+export ROCM_PATH=$THEROCK_ROOT
+export HIP_PATH=$THEROCK_ROOT
+export LD_LIBRARY_PATH="$THEROCK_ROOT/lib:$THEROCK_ROOT/lib64"
+export HIP_PATH="$THEROCK_ROOT"
+
+GGML_HIP_ROCWMMA_FATTN=OFF
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-$ROOT/build-strix-rocmfp4}"
 JOBS="${JOBS:-$(nproc)}"
 HIP_ARCH="${CMAKE_HIP_ARCHITECTURES:-gfx1151}"
-ROCM_WMMA_INCLUDE="${ROCM_WMMA_INCLUDE:-/home/caf/strix-fp4/third_party/rocWMMA/library/include}"
+ROCM_WMMA_INCLUDE="${ROCM_WMMA_INCLUDE:-$THEROCK_ROOT/include}"
 HIP_EXTRA_FLAGS="${CMAKE_HIP_FLAGS:-}"
 ROCMFP4_DECODE_TUNE="${ROCMFP4_DECODE_TUNE:-stable}"
 DECODE_TUNE_PROFILE="${ROCMFPX_DECODE_TUNE:-$ROCMFP4_DECODE_TUNE}"
@@ -47,7 +56,10 @@ cmake -S "$ROOT" -B "$BUILD_DIR" \
     -DLLAMA_BUILD_WEBUI=OFF \
     -DLLAMA_USE_PREBUILT_WEBUI=OFF \
     -DLLAMA_BUILD_TESTS=ON \
-    -DGGML_BUILD_TESTS=OFF
+    -DGGML_BUILD_TESTS=OFF \
+    -DCMAKE_PREFIX_PATH="$THEROCK_ROOT" \
+    -DROCM_PATH="$THEROCK_ROOT" \
+    -DCMAKE_HIP_COMPILER=$THEROCK_ROOT/bin/amdclang++
 
 if [[ $# -gt 0 ]]; then
     cmake --build "$BUILD_DIR" -j "$JOBS" --target "$@"
