@@ -192,6 +192,7 @@ endif()
 #
 
 add_subdirectory(src)
+add_subdirectory(radixkv)
 
 #
 # utils, programs, examples and tests
