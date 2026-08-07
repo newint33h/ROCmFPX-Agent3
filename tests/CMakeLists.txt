@@ -268,6 +268,13 @@ target_include_directories(test-radix-state-store PRIVATE ${PROJECT_SOURCE_DIR}/
 target_link_libraries(test-radix-state-store PRIVATE radixkv)
 set_tests_properties(test-radix-state-store PROPERTIES FIXTURES_REQUIRED test-download-model)
 
+# RadixKV Phase 3: cooperative priority scheduler, against a real (downloaded) model
+# (SPEC.md §5, §8.3, §11 Fase 3)
+llama_build_and_test(test-radix-scheduler.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
+target_include_directories(test-radix-scheduler PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test-radix-scheduler PRIVATE radixkv)
+set_tests_properties(test-radix-scheduler PROPERTIES FIXTURES_REQUIRED test-download-model)
+
 if (NOT GGML_BACKEND_DL)
     # these tests use the backends directly and cannot be built with dynamic loading
     llama_build_and_test(test-barrier.cpp)

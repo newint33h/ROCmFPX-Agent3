@@ -7,6 +7,8 @@ add_library(radixkv STATIC
     state_store.cpp
     radix_cache.h
     radix_cache.cpp
+    radix_scheduler.h
+    radix_scheduler.cpp
 )
 
 target_include_directories(radixkv PUBLIC .)
