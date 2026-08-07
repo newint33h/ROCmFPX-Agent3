@@ -218,6 +218,11 @@ llama_build_and_test(test-regex-partial.cpp)
 llama_build_and_test(test-radix-forest.cpp)
 target_link_libraries(test-radix-forest PRIVATE radixkv)
 
+# RadixKV Phase 2: get_k/v_fragmented gather, against a standalone llama_kv_cache
+# (no GGUF model needed -- see radix_forest.h RadixKV comments and SPEC.md §4.2, §9.4)
+llama_build_and_test(test-radix-kv-fragmented.cpp)
+target_include_directories(test-radix-kv-fragmented PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
 if (NOT ${CMAKE_SYSTEM_PROCESSOR} MATCHES "s390x")
     set(MODEL_NAME "tinyllamas/stories15M-q4_0.gguf")
     set(MODEL_HASH "SHA256=66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739")
@@ -255,6 +260,13 @@ llama_build_and_test(test-backend-sampler.cpp   LABEL "model")
 # Requires a model, uses same args pattern as test-thread-safety
 llama_build_and_test(test-state-restore-fragmented.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
 set_tests_properties(test-state-restore-fragmented PROPERTIES FIXTURES_REQUIRED test-download-model)
+
+# RadixKV Phase 2: state_store + radix_cache, against a real (downloaded) model
+# (SPEC.md §4.4, §4.4.1, §8.2)
+llama_build_and_test(test-radix-state-store.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
+target_include_directories(test-radix-state-store PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test-radix-state-store PRIVATE radixkv)
+set_tests_properties(test-radix-state-store PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 if (NOT GGML_BACKEND_DL)
     # these tests use the backends directly and cannot be built with dynamic loading

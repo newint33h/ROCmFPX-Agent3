@@ -2,10 +2,11 @@
 
 // RadixKV core data structure — see SPEC.md §3 (bosque radix) and §8.1.
 //
-// Phase 1 scope: the forest/fragment bookkeeping only. No KV tensors are
-// touched here (that lands with llama-kv-cache integration in Phase 2), no
-// state_store (radix_node::state_slot always stays -1 until Phase 2), no
-// scheduler/HTTP.
+// Phase 1 scope: the forest/fragment bookkeeping. No KV tensors are touched
+// here (that's llama-kv-cache integration, radixkv/radix_cache.h). Phase 2
+// adds state_slot wiring (set_state_slot, delete_branch returning freed
+// slots) and the padding mask for partial tails (§4.3); state_store itself
+// and the scheduler/HTTP layers still live elsewhere.
 
 #include <cstdint>
 #include <mutex>
@@ -50,6 +51,13 @@ struct kv_write_slot {
     uint32_t n_tokens = 0;
 };
 
+// Result of delete_branch(): everything returned to the free pools so the
+// caller (radix_cache) can release the state_store slots too (SPEC §4.4.1).
+struct radix_delete_result {
+    std::vector<uint32_t> freed_fragments;
+    std::vector<int32_t>  freed_state_slots;   // excludes nodes with state_slot == -1
+};
+
 class radix_forest;
 
 // Mutable handle for writing into one branch. Fragments are assigned lazily
@@ -81,11 +89,21 @@ public:
     // parent_id == -1 creates a new root (distinct system prompt / conversation).
     radix_branch create_branch(int32_t parent_id);
 
-    // Deletes branch_id and all its descendants (DFS), returns the freed fragment ids.
-    std::vector<uint32_t> delete_branch(uint32_t branch_id);
+    // Deletes branch_id and all its descendants (DFS); returns the freed
+    // fragment ids and any state_store slots those nodes held (SPEC §4.4.1).
+    radix_delete_result delete_branch(uint32_t branch_id);
 
     // Ordered root->node fragment ids needed to attend over this branch.
     std::vector<uint32_t> fragment_chain(uint32_t branch_id) const;
+
+    // Same length as fragment_chain(branch_id) * fragment_size: true for
+    // positions with real KV data, false for the unwritten tail of any
+    // ancestor's (or this node's) last fragment (SPEC §4.3).
+    std::vector<bool> padding_mask(uint32_t branch_id) const;
+
+    // Records the state_store slot snapshotted for this checkpoint (SPEC
+    // §4.4.1); called by radix_cache::commit(). node_id must exist.
+    void set_state_slot(uint32_t node_id, int32_t slot);
 
     const radix_node * get_node(uint32_t node_id) const;
     std::vector<uint32_t> roots() const;
@@ -99,6 +117,10 @@ private:
 
     kv_write_slot alloc_for_node(uint32_t node_id, uint32_t n_tokens);
     void collect_descendants(uint32_t node_id, std::vector<uint32_t> & out) const;
+
+    // Root-first list of nodes on the path to branch_id (inclusive). Shared
+    // by fragment_chain()/padding_mask() so they agree on traversal order.
+    std::vector<const radix_node *> collect_path(uint32_t branch_id) const;
 
     mutable std::mutex mutex_;
 

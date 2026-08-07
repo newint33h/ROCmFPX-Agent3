@@ -104,7 +104,7 @@ kv_write_slot radix_forest::alloc_for_node(uint32_t node_id, uint32_t n_tokens) 
     return slot;
 }
 
-std::vector<uint32_t> radix_forest::delete_branch(uint32_t branch_id) {
+radix_delete_result radix_forest::delete_branch(uint32_t branch_id) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     auto it = nodes_.find(branch_id);
@@ -116,15 +116,18 @@ std::vector<uint32_t> radix_forest::delete_branch(uint32_t branch_id) {
     std::vector<uint32_t> to_delete;
     collect_descendants(branch_id, to_delete);
 
-    std::vector<uint32_t> freed_fragments;
+    radix_delete_result result;
     for (uint32_t id : to_delete) {
         auto nit = nodes_.find(id);
         if (nit == nodes_.end()) {
             continue;
         }
         for (uint32_t frag : nit->second.fragments) {
-            freed_fragments.push_back(frag);
+            result.freed_fragments.push_back(frag);
             free_fragments_.push_back(frag);
+        }
+        if (nit->second.state_slot != -1) {
+            result.freed_state_slots.push_back(nit->second.state_slot);
         }
     }
 
@@ -142,7 +145,7 @@ std::vector<uint32_t> radix_forest::delete_branch(uint32_t branch_id) {
         nodes_.erase(id);
     }
 
-    return freed_fragments;
+    return result;
 }
 
 void radix_forest::collect_descendants(uint32_t node_id, std::vector<uint32_t> & out) const {
@@ -156,15 +159,13 @@ void radix_forest::collect_descendants(uint32_t node_id, std::vector<uint32_t> &
     }
 }
 
-std::vector<uint32_t> radix_forest::fragment_chain(uint32_t branch_id) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-
+std::vector<const radix_node *> radix_forest::collect_path(uint32_t branch_id) const {
     auto it = nodes_.find(branch_id);
     if (it == nodes_.end()) {
         throw std::invalid_argument("radix_forest: unknown branch_id");
     }
 
-    std::vector<const radix_node *> path;
+    std::vector<const radix_node *> path; // leaf-first for now
     const radix_node * cur = &it->second;
     while (true) {
         path.push_back(cur);
@@ -178,12 +179,40 @@ std::vector<uint32_t> radix_forest::fragment_chain(uint32_t branch_id) const {
         cur = &pit->second;
     }
 
+    std::reverse(path.begin(), path.end()); // root-first
+    return path;
+}
+
+std::vector<uint32_t> radix_forest::fragment_chain(uint32_t branch_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
     std::vector<uint32_t> chain;
-    for (auto rit = path.rbegin(); rit != path.rend(); ++rit) {
-        const auto & frags = (*rit)->fragments;
-        chain.insert(chain.end(), frags.begin(), frags.end());
+    for (const radix_node * node : collect_path(branch_id)) {
+        chain.insert(chain.end(), node->fragments.begin(), node->fragments.end());
     }
     return chain;
+}
+
+std::vector<bool> radix_forest::padding_mask(uint32_t branch_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    std::vector<bool> mask;
+    for (const radix_node * node : collect_path(branch_id)) {
+        const uint32_t capacity = static_cast<uint32_t>(node->fragments.size()) * fragment_size_;
+        mask.insert(mask.end(), node->n_tokens, true);
+        mask.insert(mask.end(), capacity - node->n_tokens, false);
+    }
+    return mask;
+}
+
+void radix_forest::set_state_slot(uint32_t node_id, int32_t slot) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    auto it = nodes_.find(node_id);
+    if (it == nodes_.end()) {
+        throw std::invalid_argument("radix_forest: unknown node_id");
+    }
+    it->second.state_slot = slot;
 }
 
 const radix_node * radix_forest::get_node(uint32_t node_id) const {

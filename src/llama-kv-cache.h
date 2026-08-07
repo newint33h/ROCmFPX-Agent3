@@ -165,6 +165,23 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
 
+    //
+    // RadixKV fragment gather (SPEC.md §4.2, §9.3) -- additive, opt-in API.
+    //
+
+    // Must be called once (after construction) before get_k_fragmented/get_v_fragmented.
+    // fragment_size must evenly divide get_size() (the cache's cell/token capacity).
+    void set_fragment_size(uint32_t fragment_size);
+
+    // Gathers whole FRAGMENT_SIZE-token blocks (by fragment id) out of stream 0 of
+    // this layer's K/V, in the given order, and returns a view shaped like get_k/get_v's
+    // per-stream output: [n_embd_head, n_head_kv, n_frags * fragment_size, 1].
+    // The result is always F32 (ggml_get_rows dequantizes any quantized/F16 source).
+    // Requires a single unified stream (n_stream == 1), non-transposed V, and a KV
+    // type ggml_get_rows has a kernel for (TURBO3_0/TURBO4_0 are not supported).
+    ggml_tensor * get_k_fragmented(ggml_context * ctx, int32_t il, const std::vector<uint32_t> & fragment_ids) const;
+    ggml_tensor * get_v_fragmented(ggml_context * ctx, int32_t il, const std::vector<uint32_t> & fragment_ids) const;
+
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
@@ -250,6 +267,10 @@ private:
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
 
+    // RadixKV: fragment size for get_k_fragmented/get_v_fragmented, 0 == disabled.
+    // Set via set_fragment_size().
+    uint32_t fragment_size_ = 0;
+
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
 
@@ -277,6 +298,11 @@ private:
 
     size_t size_k_bytes() const;
     size_t size_v_bytes() const;
+
+    // RadixKV: builds an I32 index tensor holding `ids` verbatim. Requires ctx to
+    // be a self-allocating (no_alloc=false) context -- deferred no_alloc filling
+    // for the live graph builder is not wired up yet.
+    ggml_tensor * build_index_tensor(ggml_context * ctx, const std::vector<uint32_t> & ids) const;
 
     ggml_tensor * build_rope_shift(
             const llama_cparams & cparams,

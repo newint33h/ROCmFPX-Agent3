@@ -167,7 +167,7 @@ static int test_free_list_reuse_after_delete() {
     bool pass = forest.n_free_fragments() == 0;
 
     auto freed = forest.delete_branch(root.node_id());
-    pass = pass && freed.size() == 4;
+    pass = pass && freed.freed_fragments.size() == 4;
     pass = pass && forest.n_free_fragments() == 4;
     pass = pass && forest.get_node(root.node_id()) == nullptr;
 
@@ -204,7 +204,7 @@ static int test_cascade_delete_no_refcount() {
     auto freed = forest.delete_branch(child1.node_id());
 
     // child1 + grandchild each used exactly 1 fragment -> 2 freed.
-    bool pass = freed.size() == 2;
+    bool pass = freed.freed_fragments.size() == 2;
     pass = pass && forest.n_free_fragments() == free_before + 2;
 
     // root and child2 (and their fragments) must survive untouched.
@@ -385,6 +385,69 @@ static int test_concurrent_create_delete() {
 }
 
 // ============================================================
+// Test 14: padding_mask marks only the unwritten tail of each node
+// ============================================================
+
+static int test_padding_mask() {
+    printf("  padding_mask marks unwritten fragment tails... ");
+
+    radix_forest forest(16, 16, /*fragment_size=*/4);
+
+    auto root  = forest.create_branch(-1);
+    root.alloc(3); // 1 fragment, 3/4 used -> tail padding of 1
+    auto child = forest.create_branch(root.node_id());
+    child.alloc(8); // 2 fragments, fully used -> no padding
+
+    auto mask = forest.padding_mask(child.node_id());
+
+    std::vector<bool> expected = { true, true, true, false, true, true, true, true, true, true, true, true };
+    bool pass = mask == expected;
+
+    printf("%s\n", pass ? "ok" : "FAILED");
+    return pass ? 0 : 1;
+}
+
+// ============================================================
+// Test 15: set_state_slot is recorded and surfaced by delete_branch
+// ============================================================
+
+static int test_state_slot_wiring() {
+    printf("  set_state_slot recorded on the node and freed on delete... ");
+
+    radix_forest forest(16, 16, 4);
+
+    auto root  = forest.create_branch(-1);
+    root.alloc(4);
+    auto child = forest.create_branch(root.node_id());
+    child.alloc(4);
+
+    bool pass = forest.get_node(root.node_id())->state_slot == -1;
+
+    forest.set_state_slot(root.node_id(), 7);
+    forest.set_state_slot(child.node_id(), 9);
+    pass = pass && forest.get_node(root.node_id())->state_slot == 7;
+    pass = pass && forest.get_node(child.node_id())->state_slot == 9;
+
+    auto freed = forest.delete_branch(root.node_id());
+    pass = pass && freed.freed_state_slots.size() == 2;
+    pass = pass && std::find(freed.freed_state_slots.begin(), freed.freed_state_slots.end(), 7)
+                       != freed.freed_state_slots.end();
+    pass = pass && std::find(freed.freed_state_slots.begin(), freed.freed_state_slots.end(), 9)
+                       != freed.freed_state_slots.end();
+
+    bool threw = false;
+    try {
+        forest.set_state_slot(999, 0);
+    } catch (const std::invalid_argument &) {
+        threw = true;
+    }
+    pass = pass && threw;
+
+    printf("%s\n", pass ? "ok" : "FAILED");
+    return pass ? 0 : 1;
+}
+
+// ============================================================
 // Main
 // ============================================================
 
@@ -413,6 +476,8 @@ int main(void) {
     run(test_fragment_pool_exhaustion);
     run(test_unknown_id_errors);
     run(test_concurrent_create_delete);
+    run(test_padding_mask);
+    run(test_state_slot_wiring);
 
     printf("\n=====================================\n");
     printf("%d/%d tests passed\n", n_total - n_fail, n_total);

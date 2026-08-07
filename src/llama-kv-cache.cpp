@@ -1262,6 +1262,87 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
             ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0);
 }
 
+//
+// RadixKV fragment gather (SPEC.md §4.2, §9.4)
+//
+
+void llama_kv_cache::set_fragment_size(uint32_t fragment_size) {
+    GGML_ASSERT(fragment_size > 0);
+    GGML_ASSERT(get_size() % fragment_size == 0 &&
+            "RadixKV: fragment_size must evenly divide the KV cache size (kv_size)");
+
+    fragment_size_ = fragment_size;
+}
+
+ggml_tensor * llama_kv_cache::build_index_tensor(ggml_context * ctx, const std::vector<uint32_t> & ids) const {
+    ggml_tensor * idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) ids.size());
+    ggml_set_name(idxs, "radix_fragment_ids");
+
+    GGML_ASSERT(idxs->data != nullptr &&
+            "RadixKV: build_index_tensor requires a self-allocating ggml_context (no_alloc=false); "
+            "deferred no_alloc filling lands with live graph-builder integration");
+
+    int32_t * data = (int32_t *) idxs->data;
+    for (size_t i = 0; i < ids.size(); i++) {
+        data[i] = (int32_t) ids[i];
+    }
+
+    return idxs;
+}
+
+ggml_tensor * llama_kv_cache::get_k_fragmented(ggml_context * ctx, int32_t il, const std::vector<uint32_t> & fragment_ids) const {
+    GGML_ASSERT(fragment_size_ > 0 && "RadixKV: call set_fragment_size() before get_k_fragmented()");
+    GGML_ASSERT(n_stream == 1 && "RadixKV fragment gather requires a single unified KV stream");
+    GGML_ASSERT(!fragment_ids.empty());
+
+    const int32_t ikv = map_layer_ids.at(il);
+    ggml_tensor * k = layers[ikv].k; // [n_embd_k_gqa, kv_size, 1], contiguous
+
+    GGML_ASSERT(!ggml_is_turbo_type(k->type) &&
+            "RadixKV: fragment gather has no ggml_get_rows kernel for TurboQuant KV types");
+
+    const int64_t n_embd_k_gqa      = k->ne[0];
+    const int64_t kv_size           = k->ne[1];
+    const int64_t n_fragments_total = kv_size / fragment_size_;
+
+    // Reinterpret the stream-0 plane as one row per fragment, so a row-gather
+    // moves a whole FRAGMENT_SIZE-token block at once.
+    ggml_tensor * k_blocks = ggml_reshape_2d(ctx, k, n_embd_k_gqa * fragment_size_, n_fragments_total);
+
+    ggml_tensor * idxs     = build_index_tensor(ctx, fragment_ids);
+    ggml_tensor * gathered = ggml_get_rows(ctx, k_blocks, idxs); // [n_embd_k_gqa*fragment_size_, n_frags], F32
+
+    const int64_t n_frags = (int64_t) fragment_ids.size();
+    return ggml_reshape_4d(ctx, gathered,
+            hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_frags * fragment_size_, 1);
+}
+
+ggml_tensor * llama_kv_cache::get_v_fragmented(ggml_context * ctx, int32_t il, const std::vector<uint32_t> & fragment_ids) const {
+    GGML_ASSERT(fragment_size_ > 0 && "RadixKV: call set_fragment_size() before get_v_fragmented()");
+    GGML_ASSERT(n_stream == 1 && "RadixKV fragment gather requires a single unified KV stream");
+    GGML_ASSERT(!fragment_ids.empty());
+    GGML_ASSERT(!v_trans && "RadixKV fragment gather does not support the transposed V cache layout yet");
+
+    const int32_t ikv = map_layer_ids.at(il);
+    ggml_tensor * v = layers[ikv].v; // [n_embd_v_gqa, kv_size, 1], contiguous
+
+    GGML_ASSERT(!ggml_is_turbo_type(v->type) &&
+            "RadixKV: fragment gather has no ggml_get_rows kernel for TurboQuant KV types");
+
+    const int64_t n_embd_v_gqa      = v->ne[0];
+    const int64_t kv_size           = v->ne[1];
+    const int64_t n_fragments_total = kv_size / fragment_size_;
+
+    ggml_tensor * v_blocks = ggml_reshape_2d(ctx, v, n_embd_v_gqa * fragment_size_, n_fragments_total);
+
+    ggml_tensor * idxs     = build_index_tensor(ctx, fragment_ids);
+    ggml_tensor * gathered = ggml_get_rows(ctx, v_blocks, idxs);
+
+    const int64_t n_frags = (int64_t) fragment_ids.size();
+    return ggml_reshape_4d(ctx, gathered,
+            hparams.n_embd_head_v(il), hparams.n_head_kv(il), n_frags * fragment_size_, 1);
+}
+
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
     GGML_UNUSED(sinfo);
 
