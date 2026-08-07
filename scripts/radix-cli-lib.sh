@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Funciones compartidas por radix-prompt.sh y radix-delete.sh.
+# No se ejecuta directamente: se importa con `source`. Requiere curl y python3.
+
+RADIX_HOST="${RADIX_HOST:-127.0.0.1}"
+RADIX_PORT="${RADIX_PORT:-18190}"
+
+# radix_post <path-con-query> [body-json]
+# Hace POST a radix-server. Si el status HTTP es 2xx imprime el body de la
+# respuesta en stdout; si no, imprime un error en stderr y retorna 1.
+radix_post() {
+    local path="$1"
+    local body="${2:-}"
+    local url="http://${RADIX_HOST}:${RADIX_PORT}${path}"
+    local response status content
+
+    if [[ -n "$body" ]]; then
+        response="$(curl -sS -w '\n%{http_code}' -X POST "$url" \
+            -H "Content-Type: application/json" -d "$body")" || {
+            echo "error: no se pudo conectar a ${url}" >&2
+            return 1
+        }
+    else
+        response="$(curl -sS -w '\n%{http_code}' -X POST "$url")" || {
+            echo "error: no se pudo conectar a ${url}" >&2
+            return 1
+        }
+    fi
+
+    status="${response##*$'\n'}"
+    content="${response%$'\n'*}"
+
+    if [[ "$status" -lt 200 || "$status" -ge 300 ]]; then
+        echo "error: ${url} devolvió HTTP ${status}: ${content}" >&2
+        return 1
+    fi
+
+    echo "$content"
+}
+
+# radix_build_message_body <role> <content> [max_tokens] [temperature]
+radix_build_message_body() {
+    python3 -c '
+import json, sys
+role, content, max_tokens, temperature = sys.argv[1:5]
+body = {"messages": [{"role": role, "content": content}]}
+if max_tokens:
+    body["max_tokens"] = int(max_tokens)
+if temperature:
+    body["temperature"] = float(temperature)
+print(json.dumps(body))
+' "$1" "$2" "${3:-}" "${4:-}"
+}
