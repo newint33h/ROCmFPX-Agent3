@@ -38,11 +38,12 @@ void radix_scheduler::submit_task(radix_task task) {
             "task types, not valid external submissions");
 }
 
-void radix_scheduler::cancel(uint32_t branch_id) {
+void radix_scheduler::cancel(uint32_t branch_id, std::function<void(radix_delete_result)> on_deleted) {
     radix_task task;
-    task.type      = task_type::CANCEL;
-    task.priority  = task_priority::CANCEL;
-    task.branch_id = branch_id;
+    task.type       = task_type::CANCEL;
+    task.priority   = task_priority::CANCEL;
+    task.branch_id  = branch_id;
+    task.on_deleted = std::move(on_deleted);
 
     std::lock_guard<std::mutex> lock(mutex_);
     cancel_queue_.push_back(std::move(task));
@@ -79,6 +80,11 @@ uint32_t radix_scheduler::n_free_seq_ids() const {
 uint32_t radix_scheduler::n_warm_branches() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return static_cast<uint32_t>(warm_branches_lru_.size());
+}
+
+bool radix_scheduler::has_pending_work() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !cancel_queue_.empty() || !commit_queue_.empty() || !prefill_queue_.empty() || !active_decodes_.empty();
 }
 
 // ============================================================
@@ -143,10 +149,17 @@ void radix_scheduler::process_cancels() {
             }
         }
 
+        radix_delete_result freed;
         try {
-            cache_.delete_branch(t.branch_id);
+            freed = cache_.delete_branch(t.branch_id);
         } catch (const std::exception &) {
-            // Unknown or already-deleted branch_id: DELETE is idempotent.
+            // Unknown or already-deleted branch_id: DELETE is idempotent,
+            // `freed` just stays empty -- on_deleted must still fire so a
+            // caller blocking on it (e.g. an HTTP handler) doesn't hang.
+        }
+
+        if (t.on_deleted) {
+            t.on_deleted(std::move(freed));
         }
     }
 }
@@ -273,14 +286,25 @@ void radix_scheduler::process_one_prefill() {
         branch_to_seq_[task.branch_id] = seq_id;
     }
 
-    if (!decode_tokens(seq_id, task.prompt, pos_start)) {
+    bool prefill_ok = decode_tokens(seq_id, task.prompt, pos_start);
+    const char * prefill_error = "prefill llama_decode failed";
+    if (prefill_ok && !task.prompt.empty()) {
+        try {
+            cache_.alloc(task.branch_id, static_cast<uint32_t>(task.prompt.size()));
+        } catch (const std::exception &) {
+            prefill_ok = false; // fragment pool exhausted: treat like a failed prefill
+            prefill_error = "radix fragment pool exhausted during prefill";
+        }
+    }
+
+    if (!prefill_ok) {
         {
             std::lock_guard<std::mutex> lk(mutex_);
             free_seq_ids_.push_back(seq_id);
             branch_to_seq_.erase(task.branch_id);
         }
         cache_.delete_branch(task.branch_id);
-        fail_task(task, "prefill llama_decode failed");
+        fail_task(task, prefill_error);
         return;
     }
 
@@ -317,6 +341,14 @@ void radix_scheduler::process_decodes() {
     for (auto & task : current) {
         if (!decode_tokens(task.seq_id, { task.last_token }, task.next_pos)) {
             task.commit = false; // can't trust a partially-failed KV state to be resumable
+            finish_task(task);
+            continue;
+        }
+
+        try {
+            cache_.alloc(task.branch_id, 1);
+        } catch (const std::exception &) {
+            task.commit = false; // fragment pool exhausted: can't keep tracking this branch's growth
             finish_task(task);
             continue;
         }

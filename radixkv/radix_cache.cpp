@@ -42,12 +42,18 @@ void radix_cache::resume(uint32_t branch_id, llama_seq_id seq_id) const {
     states_.load(node->state_slot, ctx_, seq_id);
 }
 
-void radix_cache::delete_branch(uint32_t branch_id) {
-    const auto freed = forest_.delete_branch(branch_id);
+radix_delete_result radix_cache::delete_branch(uint32_t branch_id) {
+    auto freed = forest_.delete_branch(branch_id);
     for (int32_t slot : freed.freed_state_slots) {
         states_.release(slot);
     }
     temporary_.erase(branch_id);
+    return freed;
+}
+
+kv_write_slot radix_cache::alloc(uint32_t branch_id, uint32_t n_tokens) {
+    radix_branch br(forest_, branch_id);
+    return br.alloc(n_tokens);
 }
 
 bool radix_cache::is_temporary(uint32_t branch_id) const {

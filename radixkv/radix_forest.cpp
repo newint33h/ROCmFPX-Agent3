@@ -117,6 +117,7 @@ radix_delete_result radix_forest::delete_branch(uint32_t branch_id) {
     collect_descendants(branch_id, to_delete);
 
     radix_delete_result result;
+    result.deleted_nodes = to_delete;
     for (uint32_t id : to_delete) {
         auto nit = nodes_.find(id);
         if (nit == nodes_.end()) {

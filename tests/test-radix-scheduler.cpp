@@ -28,6 +28,11 @@ struct captured_result {
     radix_task_result result;
 };
 
+struct captured_delete {
+    bool done = false;
+    radix_delete_result result;
+};
+
 static std::shared_ptr<captured_result> submit_prefill(
         radix_scheduler & sched, int32_t parent_id, std::vector<llama_token> prompt,
         bool decode, bool commit, int32_t max_tokens = -1) {
@@ -123,8 +128,15 @@ static int test_basic_prefill_decode_commit(llama_context * ctx) {
     pass = pass && cap->result.generated.size() >= 1 && cap->result.generated.size() <= 5;
     pass = pass && rig.sched.n_active_decodes() == 0;
     pass = pass && rig.sched.n_warm_branches() == 1;
-    pass = pass && rig.forest.get_node(cap->result.branch_id) != nullptr;
-    pass = pass && rig.forest.get_node(cap->result.branch_id)->state_slot != -1;
+
+    const radix_node * node = rig.forest.get_node(cap->result.branch_id);
+    pass = pass && node != nullptr;
+    pass = pass && node->state_slot != -1;
+    // The scheduler must keep the forest's own bookkeeping in sync with what
+    // was actually decoded (8 prompt tokens + however many were generated),
+    // even though attention doesn't read from these fragments yet.
+    pass = pass && node != nullptr && node->n_tokens == 8 + cap->result.generated.size();
+    pass = pass && node != nullptr && !node->fragments.empty();
 
     printf("%s\n", pass ? "ok" : "FAILED");
     return pass ? 0 : 1;
@@ -219,16 +231,29 @@ static int test_cancel_existing_branch(llama_context * ctx) {
     const uint32_t branch_id = cap->result.branch_id;
     const uint32_t free_before = rig.sched.n_free_seq_ids();
 
-    rig.sched.cancel(branch_id);
-    rig.sched.step();
+    auto deleted = std::make_shared<captured_delete>();
+    rig.sched.cancel(branch_id, [deleted](radix_delete_result r) {
+        deleted->result = std::move(r);
+        deleted->done   = true;
+    });
+    run_until(rig.sched, [&] { return deleted->done; });
 
+    pass = pass && deleted->done;
+    pass = pass && !deleted->result.freed_fragments.empty();   // the 5-token prefill did allocate fragments
+    pass = pass && deleted->result.freed_state_slots.size() == 1; // the one state_store slot from commit()
     pass = pass && rig.forest.get_node(branch_id) == nullptr;
     pass = pass && rig.sched.n_warm_branches() == 0;
     pass = pass && rig.sched.n_free_seq_ids() == free_before + 1;
 
-    // Cancelling again must not crash and must remain a no-op.
-    rig.sched.cancel(branch_id);
-    rig.sched.step();
+    // Cancelling again must not crash, must remain a no-op, and on_deleted
+    // must still fire (with nothing freed) so a caller blocking on it never hangs.
+    auto deleted2 = std::make_shared<captured_delete>();
+    rig.sched.cancel(branch_id, [deleted2](radix_delete_result r) {
+        deleted2->result = std::move(r);
+        deleted2->done   = true;
+    });
+    run_until(rig.sched, [&] { return deleted2->done; });
+    pass = pass && deleted2->done && deleted2->result.freed_fragments.empty();
     pass = pass && rig.forest.get_node(branch_id) == nullptr;
 
     printf("%s\n", pass ? "ok" : "FAILED");

@@ -54,6 +54,7 @@ struct kv_write_slot {
 // Result of delete_branch(): everything returned to the free pools so the
 // caller (radix_cache) can release the state_store slots too (SPEC §4.4.1).
 struct radix_delete_result {
+    std::vector<uint32_t> deleted_nodes;       // branch_id + all cascaded descendants (SPEC §6.2)
     std::vector<uint32_t> freed_fragments;
     std::vector<int32_t>  freed_state_slots;   // excludes nodes with state_slot == -1
 };

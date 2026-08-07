@@ -1,0 +1,244 @@
+#include "radix_http.h"
+
+#include <cpp-httplib/httplib.h>
+#include <nlohmann/json.hpp>
+
+#include "common.h"
+#include "llama-hparams.h"
+#include "llama-model.h"
+#include "radix_forest.h"
+#include "radix_scheduler.h"
+
+#include <chrono>
+#include <future>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using json = nlohmann::ordered_json;
+
+// SPEC §8.4's apply_chat_template as a free function -- see radix_http.h for why.
+static std::vector<llama_token> apply_chat_template_and_tokenize(
+        const common_chat_templates * tmpls, const llama_model * model,
+        const json & messages, bool add_generation_prompt) {
+    common_chat_templates_inputs inputs;
+    inputs.messages           = common_chat_msgs_parse_oaicompat(messages);
+    inputs.use_jinja          = true;
+    inputs.add_generation_prompt = add_generation_prompt;
+
+    const common_chat_params params = common_chat_templates_apply(tmpls, inputs);
+
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    return common_tokenize(vocab, params.prompt, /*add_special=*/true, /*parse_special=*/true);
+}
+
+// RadixKV doesn't have one canonical "bytes per fragment" yet (see
+// radix_forest.h) -- estimate it from the model's own KV-carrying layers,
+// assuming F32 (the real per-tensor dtype lands with the graph-builder
+// wiring radix_scheduler.h describes as still missing).
+static size_t estimate_bytes_per_fragment(const llama_model * model, uint32_t fragment_size) {
+    const llama_hparams & h = model->hparams;
+
+    size_t per_token_floats = 0;
+    for (uint32_t il = 0; il < h.n_layer; il++) {
+        if (!h.has_kv(il)) {
+            continue;
+        }
+        per_token_floats += static_cast<size_t>(h.n_embd_k_gqa(il) + h.n_embd_v_gqa(il));
+    }
+
+    return per_token_floats * sizeof(float) * fragment_size;
+}
+
+static bool parse_bool_param(const httplib::Request & req, const char * name, bool def) {
+    if (!req.has_param(name)) {
+        return def;
+    }
+    const std::string v = req.get_param_value(name);
+    return v == "true" || v == "1";
+}
+
+// Absent -> parent_id = -1 (new root). Present but unparseable -> false.
+static bool parse_branch_id_param(const httplib::Request & req, int32_t & out) {
+    if (!req.has_param("branch_id")) {
+        out = -1;
+        return true;
+    }
+    try {
+        out = std::stoi(req.get_param_value("branch_id"));
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+static void set_json_error(httplib::Response & res, int status, const std::string & message) {
+    res.status = status;
+    res.set_content(json{{"error", message}}.dump(), "application/json");
+}
+
+radix_http_server::radix_http_server(radix_scheduler & scheduler, radix_forest & forest, const llama_model * model, int port)
+    : scheduler_(scheduler), forest_(forest), model_(model),
+      tmpls_(common_chat_templates_init(model, "")),
+      srv_(std::make_unique<httplib::Server>()) {
+    srv_->Post("/message", [this](const httplib::Request & req, httplib::Response & res) {
+        handle_message(req, res);
+    });
+    srv_->Post("/message/delete", [this](const httplib::Request & req, httplib::Response & res) {
+        handle_message_delete(req, res);
+    });
+
+    if (!srv_->bind_to_port("127.0.0.1", port)) {
+        throw std::runtime_error("radix_http_server: failed to bind port " + std::to_string(port));
+    }
+}
+
+radix_http_server::~radix_http_server() {
+    stop();
+}
+
+void radix_http_server::start() {
+    running_.store(true, std::memory_order_relaxed);
+    scheduler_thread_ = std::thread([this] {
+        while (running_.load(std::memory_order_relaxed)) {
+            scheduler_.step();
+            if (!scheduler_.has_pending_work()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+    });
+
+    srv_->listen_after_bind(); // blocks until stop()
+}
+
+void radix_http_server::stop() {
+    running_.store(false, std::memory_order_relaxed);
+    srv_->stop();
+    if (scheduler_thread_.joinable()) {
+        scheduler_thread_.join();
+    }
+}
+
+// POST /message?branch_id=N&commit=true&decode=true, body: {messages, max_tokens, temperature} (SPEC §6.1)
+void radix_http_server::handle_message(const httplib::Request & req, httplib::Response & res) {
+    int32_t parent_id = -1;
+    if (!parse_branch_id_param(req, parent_id)) {
+        set_json_error(res, 400, "invalid branch_id");
+        return;
+    }
+
+    const bool commit = parse_bool_param(req, "commit", false);
+    const bool decode = parse_bool_param(req, "decode", true);
+
+    json body;
+    try {
+        body = json::parse(req.body);
+    } catch (const std::exception & e) {
+        set_json_error(res, 400, std::string("invalid JSON body: ") + e.what());
+        return;
+    }
+
+    if (!body.contains("messages") || !body["messages"].is_array()) {
+        set_json_error(res, 400, "\"messages\" array is required");
+        return;
+    }
+
+    std::vector<llama_token> prompt_tokens;
+    try {
+        prompt_tokens = apply_chat_template_and_tokenize(tmpls_.get(), model_, body["messages"], decode);
+    } catch (const std::exception & e) {
+        set_json_error(res, 400, std::string("failed to apply chat template: ") + e.what());
+        return;
+    }
+
+    radix_task task;
+    task.type        = task_type::PREFILL;
+    task.parent_id   = parent_id;
+    task.prompt      = prompt_tokens;
+    task.decode      = decode;
+    task.commit      = commit;
+    task.max_tokens  = body.value("max_tokens", -1);
+    task.temperature = body.value("temperature", 0.0f);
+
+    auto prom = std::make_shared<std::promise<radix_task_result>>();
+    std::future<radix_task_result> fut = prom->get_future();
+    task.on_complete = [prom](radix_task_result r) {
+        prom->set_value(std::move(r));
+    };
+
+    scheduler_.submit_task(std::move(task));
+    const radix_task_result result = fut.get();
+
+    if (!result.ok) {
+        set_json_error(res, 500, result.error);
+        return;
+    }
+
+    json out;
+    if (result.committed) {
+        out["branch_id"] = result.branch_id;
+    }
+    out["committed"] = result.committed;
+
+    if (decode) {
+        const llama_vocab * vocab = llama_model_get_vocab(model_);
+        out["message"] = {
+            { "role",    "assistant" },
+            { "content", common_detokenize(vocab, result.generated, /*special=*/false) },
+        };
+        out["tokens_generated"] = result.generated.size();
+
+        json usage;
+        usage["prefill_tokens"] = prompt_tokens.size();
+        if (result.committed) {
+            const radix_node * node = forest_.get_node(result.branch_id);
+            if (node != nullptr) {
+                usage["fragments_allocated"] = node->fragments.size();
+            }
+        }
+        out["usage"] = usage;
+    } else {
+        out["tokens_prefilled"] = prompt_tokens.size();
+    }
+
+    res.set_content(out.dump(), "application/json");
+}
+
+// POST /message/delete?branch_id=N (absent branch_id -> delete everything, SPEC §6.2)
+void radix_http_server::handle_message_delete(const httplib::Request & req, httplib::Response & res) {
+    std::vector<uint32_t> targets;
+
+    if (req.has_param("branch_id")) {
+        int32_t id = -1;
+        if (!parse_branch_id_param(req, id) || id < 0) {
+            set_json_error(res, 400, "invalid branch_id");
+            return;
+        }
+        targets.push_back(static_cast<uint32_t>(id));
+    } else {
+        targets = forest_.roots(); // a snapshot; roots created concurrently after this aren't included
+    }
+
+    std::vector<uint32_t> deleted_branches;
+    size_t freed_fragments = 0;
+
+    for (uint32_t id : targets) {
+        auto prom = std::make_shared<std::promise<radix_delete_result>>();
+        std::future<radix_delete_result> fut = prom->get_future();
+
+        scheduler_.cancel(id, [prom](radix_delete_result r) {
+            prom->set_value(std::move(r));
+        });
+
+        const radix_delete_result freed = fut.get();
+        deleted_branches.insert(deleted_branches.end(), freed.deleted_nodes.begin(), freed.deleted_nodes.end());
+        freed_fragments += freed.freed_fragments.size();
+    }
+
+    json out;
+    out["deleted_branches"] = deleted_branches;
+    out["freed_fragments"]  = freed_fragments;
+    out["freed_vram_bytes"] = freed_fragments * estimate_bytes_per_fragment(model_, forest_.fragment_size());
+
+    res.set_content(out.dump(), "application/json");
+}

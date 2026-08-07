@@ -275,6 +275,13 @@ target_include_directories(test-radix-scheduler PRIVATE ${PROJECT_SOURCE_DIR}/sr
 target_link_libraries(test-radix-scheduler PRIVATE radixkv)
 set_tests_properties(test-radix-scheduler PROPERTIES FIXTURES_REQUIRED test-download-model)
 
+# RadixKV Phase 4: minimal HTTP layer, against a real (downloaded) model
+# (SPEC.md §6, §8.4, §11 Fase 4)
+llama_build_and_test(test-radix-http.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
+target_include_directories(test-radix-http PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/vendor)
+target_link_libraries(test-radix-http PRIVATE radixkv-http)
+set_tests_properties(test-radix-http PROPERTIES FIXTURES_REQUIRED test-download-model)
+
 if (NOT GGML_BACKEND_DL)
     # these tests use the backends directly and cannot be built with dynamic loading
     llama_build_and_test(test-barrier.cpp)

@@ -30,6 +30,10 @@
 //  - radix_cache already wraps radix_forest, so the scheduler only needs
 //    radix_cache -- unlike SPEC §8.3's constructor sketch, no separate
 //    radix_forest& is threaded through (nothing here would use it).
+//  - Every real prefill/decode step also calls radix_cache::alloc() so the
+//    forest's own bookkeeping (fragment_chain, padding_mask, usage reporting
+//    for radix_http) tracks what was actually decoded, even though attention
+//    doesn't read from those fragments yet.
 
 #include <atomic>
 #include <cstdint>
@@ -41,6 +45,7 @@
 #include <vector>
 
 #include "llama.h"
+#include "radix_forest.h"
 
 class radix_cache;
 
@@ -82,7 +87,8 @@ struct radix_task {
     bool    decode = true;           // PREFILL: start decoding afterwards?
     bool    commit = false;          // on close: commit vs discard
 
-    std::function<void(radix_task_result)> on_complete;
+    std::function<void(radix_task_result)> on_complete;   // PREFILL/DECODE/COMMIT closes
+    std::function<void(radix_delete_result)> on_deleted;   // CANCEL closes
 
     // --- scheduler-owned bookkeeping for in-flight tasks; ignore when submitting ---
     llama_seq_id seq_id = -1;
@@ -98,7 +104,11 @@ public:
 
     // External entry points, mirroring SPEC §6's two endpoints.
     void submit_task(radix_task task);          // PREFILL (or CANCEL, equivalently to cancel())
-    void cancel(uint32_t branch_id);             // POST /message/delete
+
+    // POST /message/delete. Async (processed on the next step(), same as
+    // everything else); on_deleted reports what was actually freed once it
+    // runs, so an HTTP handler can block on it exactly like a PREFILL task.
+    void cancel(uint32_t branch_id, std::function<void(radix_delete_result)> on_deleted = nullptr);
 
     // One iteration of the cooperative loop (SPEC §5.3): cancels, pending
     // commits/discards, at most one prefill, then one token for every active
@@ -113,6 +123,12 @@ public:
     uint32_t n_active_decodes() const;
     uint32_t n_free_seq_ids()   const;
     uint32_t n_warm_branches()  const;
+
+    // True if step() has something to do right now (any queue non-empty or
+    // any decode active). Lets a caller running step() in a loop (e.g.
+    // radix_http's background thread) avoid busy-spinning when idle without
+    // adding latency to real work.
+    bool has_pending_work() const;
 
 private:
     void process_cancels();

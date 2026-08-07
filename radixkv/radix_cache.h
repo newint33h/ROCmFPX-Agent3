@@ -41,9 +41,18 @@ public:
     // Deletes branch_id and all its descendants: returns their fragments to
     // the pool and releases any state_store slots they held. Works on both
     // temporary and committed branches (SPEC §6.2 "borrado en cascada").
-    void delete_branch(uint32_t branch_id);
+    // Returns what was freed so callers (e.g. the /message/delete handler)
+    // can report freed_fragments/freed_vram_bytes accurately.
+    radix_delete_result delete_branch(uint32_t branch_id);
 
     bool is_temporary(uint32_t branch_id) const;
+
+    // Reserves space for n_tokens new tokens in branch_id's fragment chain
+    // (SPEC §3.3). The scheduler calls this after every real prefill/decode
+    // step so the forest's bookkeeping (fragment_chain, padding_mask, usage
+    // reporting) tracks what was actually decoded, even though attention
+    // itself doesn't read from these fragments yet (see radix_scheduler.h).
+    kv_write_slot alloc(uint32_t branch_id, uint32_t n_tokens);
 
     // Pass-throughs to the underlying llama_kv_cache (SPEC §4.2).
     ggml_tensor * get_k_fragmented(ggml_context * ctx, int32_t il, const std::vector<uint32_t> & fragment_ids) const;
