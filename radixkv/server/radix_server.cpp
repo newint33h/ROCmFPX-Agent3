@@ -21,6 +21,7 @@
 #include "radix_scheduler.h"
 #include "state_store.h"
 
+#include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <cstdio>
@@ -164,21 +165,45 @@ size_t estimate_kv_bytes_per_token(const llama_model * model) {
     return per_token_floats * sizeof(float);
 }
 
+// Decodes a handful of throwaway tokens on seq_id 0 so its per-sequence
+// state is actually populated before we measure anything against it.
+void run_throwaway_decode(llama_context * ctx, int32_t n_tokens) {
+    llama_batch batch = llama_batch_init(n_tokens, 0, 1);
+    batch.n_tokens = 0;
+    for (int32_t i = 0; i < n_tokens; i++) {
+        const int32_t idx = batch.n_tokens;
+        batch.token[idx]     = 1;
+        batch.pos[idx]       = i;
+        batch.n_seq_id[idx]  = 1;
+        batch.seq_id[idx][0] = 0;
+        batch.logits[idx]    = (i + 1 == n_tokens) ? 1 : 0;
+        batch.n_tokens++;
+    }
+    llama_decode(ctx, batch);
+    llama_batch_free(batch);
+}
+
 // state_store's slot_bytes (SPEC §4.4.1): for a hybrid attn+recurrent model,
 // LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY makes the engine serialize *only* the
-// fixed-size recurrent state, independent of how many tokens have been
-// decoded -- so measuring it once, on a completely fresh context, gives the
-// exact real size directly from the engine, no hand-computed hparams math
-// needed. For a plain (non-hybrid) model, llama_kv_cache::state_write
-// ignores that flag entirely and always serializes the whole KV cache, so
-// there's no way to keep this "GDN checkpoint" concept lean -- every
-// checkpoint has to budget for a whole context's worth of KV instead. That
-// case still works, it just isn't RadixKV's intended shape (SPEC §4.4).
+// recurrent state, whose size is fixed once a sequence has actually decoded
+// at least one token -- but measuring it against a completely untouched
+// context undercounts badly in practice (confirmed empirically: it returned
+// ~900 bytes against this fork's real hybrid CHADROCK-35B, clearly just
+// metadata -- some per-sequence recurrent-memory state appears to be sized
+// lazily on first use, not at construction). So a real throwaway decode
+// always runs first, then the seq is cleared before real use. For a plain
+// (non-hybrid) model, llama_kv_cache::state_write ignores that flag entirely
+// and always serializes the whole KV cache, so there's no way to keep this
+// "GDN checkpoint" concept lean -- every checkpoint has to budget for a
+// whole context's worth of KV instead. That case still works, it just isn't
+// RadixKV's intended shape (SPEC §4.4).
 size_t compute_state_slot_bytes(llama_context * ctx, const llama_model * model, int32_t n_ctx) {
+    run_throwaway_decode(ctx, std::min<int32_t>(64, n_ctx));
     const size_t measured = llama_state_seq_get_size_ext(ctx, /*seq_id=*/0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    llama_memory_seq_rm(llama_get_memory(ctx), /*seq_id=*/0, -1, -1); // clean slate for real use
 
     if (model_has_recurrent_layers(model)) {
-        return measured + measured / 5; // +20% margin
+        return measured + measured / 2; // +50% margin: this is our first real measurement against this fork's hybrid path, so err generous
     }
 
     fprintf(stderr,
