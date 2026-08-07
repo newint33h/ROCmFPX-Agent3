@@ -181,6 +181,23 @@ void radix_http_server::handle_message(const httplib::Request & req, httplib::Re
     }
     out["committed"] = result.committed;
 
+    // Tokens/sec metrics (SPEC §12): wall-clock time actually spent inside
+    // llama_decode() for this request, not counting scheduling/queueing
+    // overhead or sampling. Omitted when the phase didn't run (e.g. no
+    // decode_* fields for a decode=false request) or would divide by zero.
+    json usage;
+    usage["prefill_tokens"] = prompt_tokens.size();
+    if (result.prefill_ms > 0.0 && !prompt_tokens.empty()) {
+        usage["prefill_ms"] = result.prefill_ms;
+        usage["prefill_tokens_per_second"] = prompt_tokens.size() / (result.prefill_ms / 1000.0);
+    }
+    if (result.committed) {
+        const radix_node * node = forest_.get_node(result.branch_id);
+        if (node != nullptr) {
+            usage["fragments_allocated"] = node->fragments.size();
+        }
+    }
+
     if (decode) {
         const llama_vocab * vocab = llama_model_get_vocab(model_);
         out["message"] = {
@@ -189,18 +206,15 @@ void radix_http_server::handle_message(const httplib::Request & req, httplib::Re
         };
         out["tokens_generated"] = result.generated.size();
 
-        json usage;
-        usage["prefill_tokens"] = prompt_tokens.size();
-        if (result.committed) {
-            const radix_node * node = forest_.get_node(result.branch_id);
-            if (node != nullptr) {
-                usage["fragments_allocated"] = node->fragments.size();
-            }
+        if (result.decode_ms > 0.0 && !result.generated.empty()) {
+            usage["decode_ms"] = result.decode_ms;
+            usage["decode_tokens_per_second"] = result.generated.size() / (result.decode_ms / 1000.0);
         }
-        out["usage"] = usage;
     } else {
         out["tokens_prefilled"] = prompt_tokens.size();
     }
+
+    out["usage"] = usage;
 
     res.set_content(out.dump(), "application/json");
 }

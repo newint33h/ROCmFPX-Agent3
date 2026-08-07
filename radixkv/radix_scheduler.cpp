@@ -3,7 +3,14 @@
 #include "radix_cache.h"
 
 #include <algorithm>
+#include <chrono>
 #include <random>
+
+namespace {
+double elapsed_ms_since(const std::chrono::steady_clock::time_point & t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+} // namespace
 
 radix_scheduler::radix_scheduler(llama_context * ctx, radix_cache & cache)
     : ctx_(ctx), cache_(cache), vocab_(llama_model_get_vocab(llama_get_model(ctx))) {
@@ -214,11 +221,13 @@ void radix_scheduler::finish_task(radix_task & task) {
 
     if (task.on_complete) {
         radix_task_result result;
-        result.ok        = commit_error.empty();
-        result.committed = committed;
-        result.branch_id = committed ? task.branch_id : 0;
-        result.generated = std::move(task.generated);
-        result.error     = commit_error;
+        result.ok         = commit_error.empty();
+        result.committed  = committed;
+        result.branch_id  = committed ? task.branch_id : 0;
+        result.generated  = std::move(task.generated);
+        result.error      = commit_error;
+        result.prefill_ms = task.prefill_ms;
+        result.decode_ms  = task.decode_ms;
         task.on_complete(std::move(result));
     }
 }
@@ -286,7 +295,9 @@ void radix_scheduler::process_one_prefill() {
         branch_to_seq_[task.branch_id] = seq_id;
     }
 
+    const auto prefill_t0 = std::chrono::steady_clock::now();
     bool prefill_ok = decode_tokens(seq_id, task.prompt, pos_start);
+    task.prefill_ms = elapsed_ms_since(prefill_t0);
     const char * prefill_error = "prefill llama_decode failed";
     if (prefill_ok && !task.prompt.empty()) {
         try {
@@ -339,7 +350,11 @@ void radix_scheduler::process_decodes() {
     }
 
     for (auto & task : current) {
-        if (!decode_tokens(task.seq_id, { task.last_token }, task.next_pos)) {
+        const auto decode_t0 = std::chrono::steady_clock::now();
+        const bool decode_ok = decode_tokens(task.seq_id, { task.last_token }, task.next_pos);
+        task.decode_ms += elapsed_ms_since(decode_t0);
+
+        if (!decode_ok) {
             task.commit = false; // can't trust a partially-failed KV state to be resumable
             finish_task(task);
             continue;

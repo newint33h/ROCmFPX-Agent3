@@ -72,6 +72,14 @@ struct radix_task_result {
     uint32_t branch_id = 0;       // valid iff committed
     std::vector<llama_token> generated;
     std::string error;
+
+    // Wall-clock time actually spent inside llama_decode() (SPEC §12's
+    // throughput metrics), not counting scheduling/queueing overhead or
+    // sampling. 0.0 if that phase never ran (e.g. decode_ms for a
+    // decode=false request). Tokens/sec is left for the caller to derive
+    // (radix_http.cpp) since the raw ms is more broadly useful on its own.
+    double prefill_ms = 0.0;
+    double decode_ms  = 0.0;
 };
 
 struct radix_task {
@@ -96,6 +104,8 @@ struct radix_task {
     llama_token  last_token = LLAMA_TOKEN_NULL;
     uint32_t     n_generated = 0;
     std::vector<llama_token> generated;
+    double       prefill_ms = 0.0; // set once, by the single prefill llama_decode() call
+    double       decode_ms  = 0.0; // accumulated across every decode-loop tick (one llama_decode() call each)
 };
 
 class radix_scheduler {

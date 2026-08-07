@@ -144,6 +144,14 @@ int main(int argc, char ** argv) {
 
         if (ok) branch_a = parsed["branch_id"].get<uint32_t>();
         check("POST /message decode=true,commit=true returns full shape", ok);
+
+        // Tokens/sec metrics (SPEC §12): raw ms + derived rate for both phases.
+        bool metrics_ok = ok
+                && parsed["usage"].value("prefill_ms", -1.0) > 0.0
+                && parsed["usage"].value("prefill_tokens_per_second", -1.0) > 0.0
+                && parsed["usage"].value("decode_ms", -1.0) > 0.0
+                && parsed["usage"].value("decode_tokens_per_second", -1.0) > 0.0;
+        check("POST /message usage reports prefill/decode tokens-per-second", metrics_ok);
     }
 
     // 2. decode=false, commit=true: prefill-only.
@@ -162,6 +170,12 @@ int main(int argc, char ** argv) {
 
         if (ok) branch_b = parsed["branch_id"].get<uint32_t>();
         check("POST /message decode=false,commit=true prefills only", ok);
+
+        // No decode happened, so only prefill's tokens-per-second should be reported.
+        bool metrics_ok = ok
+                && parsed["usage"].value("prefill_tokens_per_second", -1.0) > 0.0
+                && !parsed["usage"].contains("decode_tokens_per_second");
+        check("POST /message decode=false usage reports prefill-only tokens-per-second", metrics_ok);
     }
 
     // 3. decode=true, commit=false: no branch_id in the response (SPEC §6.1).
