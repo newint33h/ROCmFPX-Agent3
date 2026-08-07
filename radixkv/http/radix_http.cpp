@@ -77,7 +77,8 @@ static void set_json_error(httplib::Response & res, int status, const std::strin
     res.set_content(json{{"error", message}}.dump(), "application/json");
 }
 
-radix_http_server::radix_http_server(radix_scheduler & scheduler, radix_forest & forest, const llama_model * model, int port)
+radix_http_server::radix_http_server(radix_scheduler & scheduler, radix_forest & forest, const llama_model * model, int port,
+                                      const std::string & host)
     : scheduler_(scheduler), forest_(forest), model_(model),
       tmpls_(common_chat_templates_init(model, "")),
       srv_(std::make_unique<httplib::Server>()) {
@@ -88,8 +89,8 @@ radix_http_server::radix_http_server(radix_scheduler & scheduler, radix_forest &
         handle_message_delete(req, res);
     });
 
-    if (!srv_->bind_to_port("127.0.0.1", port)) {
-        throw std::runtime_error("radix_http_server: failed to bind port " + std::to_string(port));
+    if (!srv_->bind_to_port(host, port)) {
+        throw std::runtime_error("radix_http_server: failed to bind " + host + ":" + std::to_string(port));
     }
 }
 

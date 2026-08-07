@@ -216,6 +216,7 @@ endif()
 
 if (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS)
     add_subdirectory(tools)
+    add_subdirectory(radixkv/server)
 endif()
 
 # Automatically add all files from the 'licenses' directory

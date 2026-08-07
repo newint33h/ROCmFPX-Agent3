@@ -282,6 +282,19 @@ target_include_directories(test-radix-http PRIVATE ${PROJECT_SOURCE_DIR}/src ${P
 target_link_libraries(test-radix-http PRIVATE radixkv-http)
 set_tests_properties(test-radix-http PROPERTIES FIXTURES_REQUIRED test-download-model)
 
+# RadixKV Phase 5: end-to-end test spawning the real radix-server binary as a
+# subprocess and driving it purely over HTTP (SPEC.md §7, §11 Fase 5)
+if (LLAMA_BUILD_TOOLS)
+    add_executable(test-radix-server-e2e test-radix-server-e2e.cpp)
+    target_include_directories(test-radix-server-e2e PRIVATE ${PROJECT_SOURCE_DIR}/vendor)
+    target_link_libraries(test-radix-server-e2e PRIVATE cpp-httplib)
+    add_dependencies(test-radix-server-e2e radix-server)
+    add_test(NAME test-radix-server-e2e
+        COMMAND test-radix-server-e2e --server-bin $<TARGET_FILE:radix-server> -m "${MODEL_DEST}")
+    set_property(TEST test-radix-server-e2e PROPERTY LABELS "model")
+    set_tests_properties(test-radix-server-e2e PROPERTIES FIXTURES_REQUIRED test-download-model)
+endif()
+
 if (NOT GGML_BACKEND_DL)
     # these tests use the backends directly and cannot be built with dynamic loading
     llama_build_and_test(test-barrier.cpp)

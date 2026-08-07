@@ -26,6 +26,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <thread>
 
 #include "chat.h" // common_chat_templates_ptr
@@ -39,8 +40,10 @@ class radix_forest;
 class radix_http_server {
 public:
     // Binds the listening socket immediately; throws std::runtime_error if
-    // the port can't be bound.
-    radix_http_server(radix_scheduler & scheduler, radix_forest & forest, const llama_model * model, int port);
+    // the port can't be bound. host defaults to loopback-only; pass "0.0.0.0"
+    // to accept external connections.
+    radix_http_server(radix_scheduler & scheduler, radix_forest & forest, const llama_model * model, int port,
+                       const std::string & host = "127.0.0.1");
     ~radix_http_server();
 
     // Spawns the background thread that repeatedly calls scheduler.step()
