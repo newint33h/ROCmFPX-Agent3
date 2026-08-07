@@ -18,13 +18,26 @@
 using json = nlohmann::ordered_json;
 
 // SPEC §8.4's apply_chat_template as a free function -- see radix_http.h for why.
+//
+// enable_thinking mirrors llama-server's `--reasoning on/off` (SPEC.md has no
+// equivalent server-wide flag): both ultimately just set the same
+// `enable_thinking` Jinja variable the chat template checks
+// (common/chat.cpp:782, :2170) to decide whether to inject a <think> scaffold.
+// Unlike llama-server, this isn't a server-startup flag here -- it's a
+// per-request field in /message's body, same as temperature/max_tokens,
+// since RadixKV has no other per-request generation knobs at the server
+// level. There's no reasoning-content split (llama-server's
+// --reasoning-format) or reasoning token budget (--reasoning-budget) yet:
+// this server never parses the generated text at all, it's returned verbatim
+// (including any <think>...</think> the model produces) in `message.content`.
 static std::vector<llama_token> apply_chat_template_and_tokenize(
         const common_chat_templates * tmpls, const llama_model * model,
-        const json & messages, bool add_generation_prompt) {
+        const json & messages, bool add_generation_prompt, bool enable_thinking) {
     common_chat_templates_inputs inputs;
     inputs.messages           = common_chat_msgs_parse_oaicompat(messages);
     inputs.use_jinja          = true;
     inputs.add_generation_prompt = add_generation_prompt;
+    inputs.enable_thinking    = enable_thinking;
 
     const common_chat_params params = common_chat_templates_apply(tmpls, inputs);
 
@@ -144,9 +157,11 @@ void radix_http_server::handle_message(const httplib::Request & req, httplib::Re
         return;
     }
 
+    const bool enable_thinking = body.value("enable_thinking", true);
+
     std::vector<llama_token> prompt_tokens;
     try {
-        prompt_tokens = apply_chat_template_and_tokenize(tmpls_.get(), model_, body["messages"], decode);
+        prompt_tokens = apply_chat_template_and_tokenize(tmpls_.get(), model_, body["messages"], decode, enable_thinking);
     } catch (const std::exception & e) {
         set_json_error(res, 400, std::string("failed to apply chat template: ") + e.what());
         return;

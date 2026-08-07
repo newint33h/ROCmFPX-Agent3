@@ -38,16 +38,18 @@ radix_post() {
     echo "$content"
 }
 
-# radix_build_message_body <role> <content> [max_tokens] [temperature]
+# radix_build_message_body <role> <content> [max_tokens] [temperature] [enable_thinking: true|false|""]
 radix_build_message_body() {
     python3 -c '
 import json, sys
-role, content, max_tokens, temperature = sys.argv[1:5]
+role, content, max_tokens, temperature, enable_thinking = sys.argv[1:6]
 body = {"messages": [{"role": role, "content": content}]}
 if max_tokens:
     body["max_tokens"] = int(max_tokens)
 if temperature:
     body["temperature"] = float(temperature)
+if enable_thinking:
+    body["enable_thinking"] = enable_thinking == "true"
 print(json.dumps(body))
-' "$1" "$2" "${3:-}" "${4:-}"
+' "$1" "$2" "${3:-}" "${4:-}" "${5:-}"
 }

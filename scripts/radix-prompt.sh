@@ -8,6 +8,9 @@
 #   # Continuar desde esa rama, pedir algo y guardar la respuesta:
 #   ./scripts/radix-prompt.sh --commit --branch-id "$BID" --decode "Buscame en la libreria el codigo de..."
 #
+#   # Sin razonamiento (equivalente a --reasoning off en llama-server):
+#   ./scripts/radix-prompt.sh --commit --branch-id "$BID" --decode --no-think "Respondeme directo, sin pensar en voz alta."
+#
 # Variables de entorno: RADIX_HOST (default 127.0.0.1), RADIX_PORT (default 18190).
 
 set -euo pipefail
@@ -22,6 +25,7 @@ branch_id=""
 role="user"
 max_tokens=""
 temperature=""
+enable_thinking=""
 quiet=false
 
 usage() {
@@ -36,6 +40,8 @@ Opciones:
   --role ROLE          Rol del mensaje: system|user|assistant|tool (default: user)
   --max-tokens N       Límite de tokens a generar
   --temperature F      Temperatura de sampling (default del server: 0.0)
+  --think              Habilita el razonamiento/thinking del modelo (<think>...</think>)
+  --no-think           Desactiva el razonamiento del modelo (equivalente a --reasoning off)
   -q, --quiet          Imprime solo el branch_id (vacío si no se confirmó)
   -h, --help           Muestra esta ayuda
 
@@ -78,6 +84,14 @@ while [[ $# -gt 0 ]]; do
             temperature="$2"
             shift 2
             ;;
+        --think)
+            enable_thinking=true
+            shift
+            ;;
+        --no-think)
+            enable_thinking=false
+            shift
+            ;;
         -q|--quiet)
             quiet=true
             shift
@@ -113,7 +127,7 @@ if [[ -n "$branch_id" ]]; then
     query="branch_id=${branch_id}&${query}"
 fi
 
-body="$(radix_build_message_body "$role" "$message" "$max_tokens" "$temperature")"
+body="$(radix_build_message_body "$role" "$message" "$max_tokens" "$temperature" "$enable_thinking")"
 response="$(radix_post "/message?${query}" "$body")"
 
 if [[ "$quiet" == "true" ]]; then

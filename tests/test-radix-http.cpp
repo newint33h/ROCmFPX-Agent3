@@ -154,6 +154,18 @@ int main(int argc, char ** argv) {
         check("POST /message usage reports prefill/decode tokens-per-second", metrics_ok);
     }
 
+    // 1b. enable_thinking=false must be accepted and not break the pipeline.
+    // The tiny test model has no <think> chat-template branch to actually
+    // exercise, so this only proves the field is plumbed through safely --
+    // the real effect (verified manually against CHADROCK-35B) is that it
+    // suppresses the model's <think>...</think> preamble entirely.
+    {
+        json body = { { "messages", json::array({ { {"role", "user"}, {"content", "hi"} } }) },
+                       { "max_tokens", 5 }, { "enable_thinking", false } };
+        auto res = post("/message?decode=true", body);
+        check("POST /message accepts enable_thinking=false", res && res->status == 200);
+    }
+
     // 2. decode=false, commit=true: prefill-only.
     {
         json body = { { "messages", json::array({ { {"role", "user"}, {"content", "prep"} } }) } };
