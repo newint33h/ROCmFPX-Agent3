@@ -14,6 +14,9 @@ radix_post() {
     local url="http://${RADIX_HOST}:${RADIX_PORT}${path}"
     local response status content
 
+    local curl_start curl_end curl_elapsed
+    curl_start=$(date +%s%N)
+
     if [[ -n "$body" ]]; then
         response="$(curl -sS -w '\n%{http_code}' -X POST "$url" \
             -H "Content-Type: application/json" -d "$body")" || {
@@ -26,6 +29,10 @@ radix_post() {
             return 1
         }
     fi
+
+    curl_end=$(date +%s%N)
+    curl_elapsed=$(( (curl_end - curl_start) / 1000000 ))
+    echo "[radix-cli] curl POST ${path} completed in ${curl_elapsed}ms" >&2
 
     status="${response##*$'\n'}"
     content="${response%$'\n'*}"

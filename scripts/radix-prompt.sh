@@ -128,7 +128,10 @@ if [[ -n "$branch_id" ]]; then
 fi
 
 body="$(radix_build_message_body "$role" "$message" "$max_tokens" "$temperature" "$enable_thinking")"
+
+echo "[radix-prompt] Sending request at $(date +%s%N)" >&2
 response="$(radix_post "/message?${query}" "$body")"
+echo "[radix-prompt] Response received at $(date +%s%N)" >&2
 
 if [[ "$quiet" == "true" ]]; then
     python3 -c 'import json,sys; print(json.load(sys.stdin).get("branch_id",""))' <<<"$response"

@@ -29,13 +29,15 @@ Un sistema de cache KV basado en un **bosque radix** (varios árboles) donde:
 
 ### 1.3 Analogía Git
 
-| Concepto Git       | Equivalente RadixKV                          |
+| Concepto Git       | Equivalente RadixKV (API)                    |
 |--------------------|----------------------------------------------|
 | `commit`           | `branch_id` confirmado (checkpoint estable)  |
 | `working tree`     | Decode temporal (no confirmado)              |
 | `git checkout`     | `POST /message?branch_id=N`                  |
-| `git branch`       | `POST /message?...&commit=true`              |
+| `git branch`       | `POST /message?branch_id=N&commit=true`      |
+| `git checkout -b`  | `POST /message?commit=true` (raíz nueva)     |
 | `git branch -D`    | `POST /message/delete?branch_id=N`           |
+| `git reset --hard` | `POST /message/delete` (sin branch_id)       |
 | múltiples repos    | múltiples raíces (system prompts distintos)  |
 
 ---
@@ -460,6 +462,10 @@ T3:  Decode A  Decode B  Decode C  Decode D    → 4 decodes activos
 
 Solo **dos** endpoints. El formateo de `messages` usa la plantilla de chat del modelo (tokenizer de llama.cpp). Parámetros de control van en query string; el cuerpo lleva los `messages`.
 
+> **CLI helpers** (ver `scripts/radix-cli-lib.sh`):
+> - `radix_post <path-con-query> [body-json]` — Hace POST a `http://${RADIX_HOST}:${RADIX_PORT}${path}`. Si status 2xx imprime el body en stdout; si no, imprime error en stderr y retorna 1.
+> - `radix_build_message_body <role> <content> [max_tokens] [temperature] [enable_thinking]` — Construye el JSON del body: `{"messages":[{"role":role,"content":content}], ...}`.
+
 ### 6.1 `POST /message` — prefill + decode + commit
 
 ```
@@ -471,7 +477,8 @@ Content-Type: application/json
     { "role": "user", "content": "¿Este código tiene bugs?" }
   ],
   "max_tokens": 256,      // opcional (default: sin límite hasta EOS)
-  "temperature": 0.0      // opcional (default 0.0, ver §10.1)
+  "temperature": 0.0,     // opcional (default 0.0, ver §10.1)
+  "enable_thinking": true  // opcional (default: no incluido; ver §6.1.1)
 }
 ```
 
@@ -480,8 +487,18 @@ Semántica de los query params:
 | Param        | Default | Significado |
 |--------------|---------|-------------|
 | `branch_id`  | (ninguno) | Branch desde donde continuar. Si se **omite**, se crea una **raíz nueva** (nuevo system prompt / conversación). |
-| `decode`     | `true`  | Si `true`, tras el prefill genera la siguiente respuesta del LLM. Si `false`, solo hace prefill de los `messages` (útil para "precalentar" un prefijo). |
-| `commit`     | `false` | Si `true`, la rama resultante se vuelve **permanente** y la respuesta incluye un `branch_id` nuevo para reanudar. Si `false`, la rama es **temporal** y su KV se libera al terminar (§3.4). |
+| `decode`     | `true`  | Si `true`, tras el prefill genera la siguiente respuesta del LLM. Si `false` (`--no-decode`), solo hace prefill de los `messages` (útil para "precalentar" un prefijo). |
+| `commit`     | `false` | Si `true` (`--commit`), la rama resultante se vuelve **permanente** y la respuesta incluye un `branch_id` nuevo para reanudar. Si `false`, la rama es **temporal** y su KV se libera al terminar (§3.4). |
+
+#### 6.1.1 Razonamiento / Thinking
+
+El campo `enable_thinking` en el body controla si el modelo produce razonamiento en voz alta (`<think>...<\/think>`). Se configura vía:
+
+| CLI flag | Valor de `enable_thinking` |
+|----------|--------------------------|
+| `--think` | `true` |
+| `--no-think` | `false` |
+| (ninguno) | no incluido en el body (usa default del server) |
 
 **Respuesta (con `decode=true`):**
 
@@ -524,6 +541,28 @@ POST /message?branch_id=50&decode=false&commit=true
 { "messages": [ { "role": "tool", "content": "<stdout del build>" } ] }
 ```
 
+**Ejemplos de uso desde CLI (`radix-prompt.sh`):**
+
+```bash
+# Nueva conversación (system prompt), guardarla y quedarme solo con el branch_id:
+BID=$(./scripts/radix-prompt.sh --commit --role system --quiet "Eres un asistente que...")
+
+# Continuar desde esa rama, pedir algo y guardar la respuesta:
+./scripts/radix-prompt.sh --commit --branch-id "$BID" --decode "Buscame en la libreria el codigo de..."
+
+# Sin razonamiento (equivalente a --reasoning off en llama-server):
+./scripts/radix-prompt.sh --commit --branch-id "$BID" --decode --no-think "Respondeme directo, sin pensar en voz alta."
+```
+
+**Parámetros adicionales del request body:**
+
+| Campo | Tipo | Default | Descripción |
+|-------|------|---------|-------------|
+| `messages` | array | (requerido) | Lista de `{role, content}`. Roles: `system`, `user`, `assistant`, `tool`. |
+| `max_tokens` | int | sin límite | Límite de tokens a generar. |
+| `temperature` | float | 0.0 | Temperatura de sampling. |
+| `enable_thinking` | bool | no incluido | Habilita/desactiva el razonamiento/thinking del modelo. |
+
 ### 6.2 `POST /message/delete` — borrado en cascada
 
 ```
@@ -532,6 +571,19 @@ POST /message/delete?branch_id=51
 
 - Borra la rama `51` y **todos sus hijos** (§3.3), liberando sus fragments.
 - **Sin `branch_id`** → borra **todo el cache** (todas las raíces y sus subárboles; reset del pool de fragments).
+
+**Ejemplos de uso desde CLI (`radix-delete.sh`):**
+
+```bash
+# Borra la rama 54 y su subárbol:
+./scripts/radix-delete.sh --branch-id 54
+
+# Borra TODO el cache (irreversible, pide confirmación):
+./scripts/radix-delete.sh --all
+
+# Sin pedir confirmación:
+./scripts/radix-delete.sh --all -y
+```
 
 **Respuesta:**
 
@@ -549,34 +601,48 @@ POST /message/delete?branch_id=51
 
 ### 7.1 Caso de uso típico
 
-```
-1. Nueva conversación: system prompt + código Python. Guardar.
-   POST /message?commit=true&decode=false
-   { messages: [ {role:"system",...}, {role:"user", content:"<code>"} ] }
-   → branch_id: 50   (checkpoint caliente, sin respuesta aún)
+```bash
+# 1. Nueva conversación: system prompt + código Python. Guardar.
+BID=$(./scripts/radix-prompt.sh --commit --role system --quiet "Eres un asistente...")
+# → HTTP: POST /message?commit=true&decode=false
+# → body: { messages: [ {role:"system",...}, {role:"user", content:"<code>"} ] }
+# → branch_id: 50   (checkpoint caliente, sin respuesta aún)
 
-2. Preguntar "¿Es seguro?" SIN guardar (exploración):
-   POST /message?branch_id=50&decode=true            (commit por defecto = false)
-   → committed:false, message:{...}      (KV liberado al terminar)
+# 2. Preguntar "¿Es seguro?" SIN guardar (exploración):
+./scripts/radix-prompt.sh --branch-id "$BID" --decode "¿Es seguro?"
+# → HTTP: POST /message?branch_id=50&decode=true
+# → committed:false, message:{...}      (KV liberado al terminar)
 
-3. Preguntar "¿Tiene bugs?" y GUARDAR la respuesta útil:
-   POST /message?branch_id=50&decode=true&commit=true
-   → branch_id: 54, message:{...}
+# 3. Preguntar "¿Tiene bugs?" y GUARDAR la respuesta útil:
+./scripts/radix-prompt.sh --commit --branch-id "$BID" --decode "¿Tiene bugs?"
+# → HTTP: POST /message?branch_id=50&decode=true&commit=true
+# → branch_id: 54, message:{...}
 
-4. Continuar desde la respuesta guardada:
-   POST /message?branch_id=54&decode=true&commit=true
-   { messages:[ {role:"user", content:"Corrige el bug"} ] }
-   → branch_id: 56
+# 4. Continuar desde la respuesta guardada:
+./scripts/radix-prompt.sh --commit --branch-id 54 --decode "Corrige el bug"
+# → HTTP: POST /message?branch_id=54&decode=true&commit=true
+# → body: { messages:[ {role:"user", content:"Corrige el bug"} ] }
+# → branch_id: 56
 ```
 
 ### 7.2 Descarte de memoria
 
-```
+```bash
 # El harness decide que el subárbol 54 ya no sirve:
-POST /message/delete?branch_id=54
+./scripts/radix-delete.sh --branch-id 54
 → libera fragments de 54 y descendientes
 
 # Limpiar TODO entre sesiones:
+./scripts/radix-delete.sh --all
+→ reset completo del cache
+```
+
+O directamente vía HTTP:
+
+```
+POST /message/delete?branch_id=54
+→ libera fragments de 54 y descendientes
+
 POST /message/delete
 → reset completo del cache
 ```
@@ -735,6 +801,33 @@ private:
 
     llama_tokens apply_chat_template(const nlohmann::json& messages) const;  // tokenizer llama.cpp
 };
+```
+
+### 8.5 CLI Helpers (`scripts/radix-cli-lib.sh`)
+
+Funciones bash compartidas por `radix-prompt.sh` y `radix-delete.sh`:
+
+#### `radix_post <path-con-query> [body-json]`
+
+Hace POST a `http://${RADIX_HOST}:${RADIX_PORT}${path}`.
+
+- Si status HTTP es **2xx** → imprime el body de la respuesta en **stdout**.
+- Si status es **4xx/5xx** → imprime `error: ${url} devolvió HTTP ${status}: ${content}` en **stderr** y retorna **1**.
+- Mide y reporta el tiempo de curl en ms: `[radix-cli] curl POST ${path} completed in ${N}ms`.
+
+Variables de entorno: `RADIX_HOST` (default `127.0.0.1`), `RADIX_PORT` (default `18190`).
+
+#### `radix_build_message_body <role> <content> [max_tokens] [temperature] [enable_thinking]`
+
+Construye el JSON del body para `POST /message`:
+
+```json
+{
+  "messages": [{ "role": "<role>", "content": "<content>" }],
+  "max_tokens": <N>,           // solo si se provee
+  "temperature": <F>,          // solo si se provee
+  "enable_thinking": <bool>    // solo si se provee (true/false)
+}
 ```
 
 ---
