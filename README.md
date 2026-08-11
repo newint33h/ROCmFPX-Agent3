@@ -4,6 +4,9 @@
 > **Hardware objetivo:** AMD Strix Halo — **128 GB memoria unificada** (gfx1151)
 > **Backend:** llama.cpp + ROCm / HIP + Vulkan
 > **Licencia:** MIT (basado en llama.cpp)
+> **Nota:** La documentación y explicación del código fuente se encuentra en la rama **`agent`**.
+
+> ⚠️ **IMPORTANTE:** La rama **`agent`** es la rama principal de este proyecto. Aquí es donde se encuentra todo el código funcional, la documentación y las explicaciones detalladas. La rama `main` puede contener código diferente o desactualizado. **Si buscas el código de ROCmFPX-Agent3, usa la rama `agent`.**
 
 ---
 
@@ -16,6 +19,20 @@ En lugar de modelar la inferencia como una secuencia lineal de chat (como hacen 
 - **El contexto es controlable por API:** un harness externo decide exactamente desde qué rama continuar, qué ramas confirmar y cuáles descartar.
 - **La memoria es eficiente:** las ramas no confirmadas se liberan automáticamente, ahorrando VRAM/Unified Memory.
 - **El control es granular:** borrado en cascada de subárboles, checkpoints reanudables con estado recurrente, y gestión de memoria por fragments.
+
+### Modelo base de esta prueba de concepto
+
+El modelo utilizado como base para esta prueba de concepto es:
+
+| Propiedad | Valor |
+|---|---|
+| **Modelo** | [chadrock-35b-ace-saber-rocmfp4-mtp](https://huggingface.co/jcbtc/chadrock-35b-ace-saber-rocmfp4-mtp) |
+| **Autor** | jcbtc (Hugging Face) |
+| **Tamaño** | ~35B parámetros |
+| **Cuantización** | ROCmFP4 (MTP-ready) |
+| **Framework** | ROCm / HIP + Vulkan |
+
+Este modelo fue seleccionado por su compatibilidad con la cuantización ROCmFP4 y el decoding MTP (Multi-Token Prediction), habilitando el pipeline completo de inferencia optimizado para Strix Halo.
 
 ### Conceptos clave implementados
 
@@ -131,8 +148,9 @@ export GGML_HIP_ENABLE_UNIFIED_MEMORY=1
 ### Build para Strix Halo
 
 ```bash
-git clone https://github.com/charlie12345/ROCmFPX.git
-cd ROCmFPX
+git clone https://github.com/newint33h/llamacpp-controllable-context-attention.git
+cd llamacpp-controllable-context-attention
+git checkout agent
 
 env JOBS=16 scripts/build-strix-rocmfp4-mtp.sh
 ```
