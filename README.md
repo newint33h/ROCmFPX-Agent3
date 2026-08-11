@@ -1,380 +1,533 @@
-# ROCmFPX for llama.cpp
+# ROCmFPX-Agent3 — Proof of Concept: Controllable Context Attention
 
-Experimental AMD-focused ROCmFP3, ROCmFP4, ROCmFP6, and ROCmFP8 quantization
-formats for `llama.cpp`.
+> **Estado:** Proof of Concept (PoC) experimental
+> **Hardware objetivo:** AMD Strix Halo — **128 GB memoria unificada** (gfx1151)
+> **Backend:** llama.cpp + ROCm / HIP + Vulkan
+> **Licencia:** MIT (basado en llama.cpp)
 
-This repository is for people who want to download, compile, quantize, and test
-the ROCmFPX family directly from:
+---
 
-```text
-https://github.com/charlie12345/ROCmFPX/tree/experimental-rocmfpx-branch
+## ¿Qué es este proyecto?
+
+**ROCmFPX-Agent3** es un *proof of concept* que explora un paradigma nuevo de inferencia: **Controllable Context Attention** (Atención de Contexto Controlable).
+
+En lugar de modelar la inferencia como una secuencia lineal de chat (como hacen llama-server, vLLM, TGI), este proyecto implementa un **bosque radix** donde cada nodo es un checkpoint de inferencia independiente. El resultado es un sistema donde:
+
+- **El contexto es controlable por API:** un harness externo decide exactamente desde qué rama continuar, qué ramas confirmar y cuáles descartar.
+- **La memoria es eficiente:** las ramas no confirmadas se liberan automáticamente, ahorrando VRAM/Unified Memory.
+- **El control es granular:** borrado en cascada de subárboles, checkpoints reanudables con estado recurrente, y gestión de memoria por fragments.
+
+### Conceptos clave implementados
+
+| Concepto | Descripción |
+|----------|-------------|
+| **Radix Attention** | El KV cache se organiza como un bosque radix (múltiples árboles). Cada nodo es un checkpoint con su propio KV. La atención se reconstruye por *gather* de fragments a lo largo de la cadena raíz→nodo. |
+| **Page Attention** | La memoria KV se divide en *fragments* no contiguos (similar a PagedAttention de vLLM). Un pool global de fragments se asigna dinámicamente y se reutiliza al borrar ramas. |
+| **State Store** | Para modelos híbridos (atención + capas recurrentes como Gated DeltaNet), el estado recurrente se snapshotea en un almacén separado de slots fijos, permitiendo reanudar decodes desde checkpoints exactos. |
+| **Scheduler Cooperativo** | Un scheduler con prioridades (CANCEL > COMMIT > PREFILL > DECODE) que pausa decodes entre tokens para dar prioridad a prefills, optimizando throughput total del harness. |
+| **Controllable Context** | El harness controla completamente el ciclo de vida del contexto: crear raíces, bifurcar, confirmar (commit), explorar temporalmente, y borrar en cascada. |
+
+### Analogía con Git
+
+| Concepto Git | Equivalente RadixKV |
+|---|---|
+| `commit` | `branch_id` confirmado (checkpoint estable) |
+| `working tree` | Decode temporal (no confirmado) |
+| `git checkout` | `POST /message?branch_id=N` |
+| `git branch` | `POST /message?branch_id=N&commit=true` |
+| `git checkout -b` | `POST /message?commit=true` (raíz nueva) |
+| `git branch -D` | `POST /message/delete?branch_id=N` |
+| `git reset --hard` | `POST /message/delete` (sin branch_id) |
+
+---
+
+## Arquitectura del Sistema
+
+```
+┌─────────────────────────────────────────────────────┐
+│              RadixKV Server                         │
+│                                                     │
+│  ┌─────────────┐  ┌──────────────┐  ┌────────────┐  │
+│  │  Scheduler  │  │ Radix Forest │  │ HTTP       │  │
+│  │ (cooperativo│  │ + Fragment   │  │ (httplib)  │  │
+│  │  priority)  │  │  Manager     │  │            │  │
+│  └──────┬──────┘  └──────┬───────┘  └────────────┘  │
+│         │                │                         │
+│  ┌──────┴────────────────┴──────────────────────┐  │
+│  │        llama_decode()                      │  │
+│  │        (llama.cpp como librería)            │  │
+│  └────────────────────────────────────────────┘  │
+└─────────────────────────────────────────────────┘
+         │
+    ┌────┴─────┐
+    │ llama.cpp│  ← Motor de inferencia
+    │  (lib)   │     • GGUF loading
+    │          │     • Kernels ROCm/HIP + Vulkan
+    │          │     • Cuantizaciones ROCmFPX
+    └──────────┘
 ```
 
-The same source is intended to live on `main` so GitHub shows the ROCmFPX
-instructions by default.
+### Componentes principales
 
-> Status: experimental research build. Results are hardware-, driver-, model-,
-> and prompt-sensitive. Use BF16/F16 sources for real quality tests.
+| Componente | Archivo | Responsabilidad |
+|------------|---------|-----------------|
+| **Radix Forest** | `radixkv/radix_forest.h/.cpp` | Estructura de datos del bosque: nodos, ramas, pool de fragments, `create_branch()`, `delete_branch()`, `fragment_chain()` |
+| **Radix Cache** | `radixkv/radix_cache.h/.cpp` | Integra `llama_kv_cache` + `radix_forest` + `state_store`. Gestiona el ciclo de vida temporal/confirmado y el acceso fragmentado al KV. |
+| **State Store** | `radixkv/state_store.h/.cpp` | Pool de slots de memoria para snapshotear el estado recurrente de modelos híbridos (Gated DeltaNet). `save()` / `load()` exactos. |
+| **Scheduler** | `radixkv/radix_scheduler.h/.cpp` | Scheduler cooperativo con prioridades. Cola de tareas (CANCEL, COMMIT, PREFILL, DECODE). Loop determinístico vía `step()`. |
+| **HTTP Server** | `radixkv/http/radix_http.h/.cpp` | Servidor HTTP mínimo sobre `httplib`. Dos endpoints: `POST /message` y `POST /message/delete`. |
+| **Radix Server** | `radixkv/server/radix_server.cpp` | Punto de entrada CLI. Carga GGUF, wirea todos los componentes, levanta el servidor. |
 
-## What Is ROCmFPX?
+---
 
-ROCmFPX is a family of GGUF model-weight quants:
+## Optimización AMD ROCm — Strix Halo 128GB
 
-| Family name | GGUF preset | Role |
-|---|---|---|
-| ROCmFP3 | `Q3_0_ROCMFPX` | smallest experimental ROCmFPX weight format |
-| ROCmFP4 | `Q4_0_ROCMFP4`, `Q4_0_ROCMFP4_FAST` | promoted 4-bit ROCm family baseline |
-| ROCmFP6 | `Q6_0_ROCMFPX` | middle quality/size ROCmFPX weight format |
-| ROCmFP8 | `Q8_0_ROCMFPX` | high-quality ROCmFPX reference format |
+Este PoC está específicamente optimizado para **AMD Strix Halo** (gfx1151) con **128 GB de memoria unificada**:
 
-Agent-specific versions are also available:
+### Cuantización ROCmFPX
 
-| Family name | Agent preset | Role |
-|---|---|---|
-| ROCmFP3 Agent | `Q3_0_ROCMFPX_AGENT` | low-bit ROCmFPX with protected agent tensors |
-| ROCmFP6 Agent | `Q6_0_ROCMFPX_AGENT` | middle ROCmFPX with protected agent tensors |
-| ROCmFP8 Agent | `Q8_0_ROCMFPX_AGENT` | high-quality ROCmFPX with protected agent tensors |
-| ROCmFP4 Agent | `Q4_0_ROCMFP4_COHERENT` | ROCmFP4 coherent agent-oriented preset |
+El proyecto incluye la familia de cuantizaciones **ROCmFPX**, diseñadas para AMD:
 
-ROCmFPX is not a K/V-cache-only compression trick. It is a set of actual GGUF
-model-weight tensor formats with CPU reference paths plus ROCm/HIP and Vulkan
-kernel coverage.
+| Formato | GGUF Preset | Descripción |
+|---------|-------------|-------------|
+| ROCmFP3 | `Q3_0_ROCMFPX` | Formato experimental de menor tamaño |
+| ROCmFP4 | `Q4_0_ROCMFP4`, `Q4_0_ROCMFP4_FAST` | Baseline 4-bit de la familia ROCm |
+| ROCmFP6 | `Q6_0_ROCMFPX` | Calidad/tamaño intermedio |
+| ROCmFP8 | `Q8_0_ROCMFPX` | Referencia de alta calidad |
 
-## Contributors And Credit
+Presets orientados a agentes con protección de tensores críticos (embeddings, atención Q/K/V/O, FFN):
 
-This work builds on `llama.cpp`; upstream authors and contributors retain credit
-under the MIT license. See `AUTHORS`, `LICENSE`, and `THIRD_PARTY_NOTICES.md`.
+| Preset | Descripción |
+|--------|-------------|
+| `Q3_0_ROCMFPX_AGENT` | Low-bit con tensores protegidos |
+| `Q4_0_ROCMFP4_COHERENT` | ROCmFP4 coherente para agentes |
+| `Q6_0_ROCMFPX_AGENT` | Medio con tensores protegidos |
+| `Q8_0_ROCMFPX_AGENT` | Alta calidad con tensores protegidos |
 
-ROCmFP4 and ROCmFPX experiment work in this branch was driven by
-`charlie12345` / `caf`, with iterative code and review assistance from Codex,
-Grok, Gemini, and Composer 2.5. Preserve these credits when copying the branch
-or publishing derived builds.
+### Kernels ROCm y Vulkan
 
-Additional ROCmFPX contributors:
+- **HIP/ROCm kernels** para dequantización ROCmFPX, matmul, matvec, flash attention
+- **Vulkan compute shaders** como fallback/alternativa para las mismas operaciones
+- **TurboQuant** para cuantización del KV cache en runtime (`turbo3`, `turbo4`)
+- **MTP (Multi-Token Prediction)** decoding con self-speculative verification
 
-- `ciru-ai`: ROCmFPX FP3 Vulkan matvec/dequant speed path and
-  request-level MTP serving controls.
-- `PlunderStruck` / Aydan S.: TurboQuant `turbo3`/`turbo4` K/V-cache
-  quantization paths for ROCm/HIP and Vulkan.
-
-## Why It Is Different From Regular Quants
-
-Most regular GGUF quants target broad size/quality tradeoffs. ROCmFPX is
-AMD-oriented and keeps the ROCmFP4 discipline:
-
-- 32-weight blocks for CPU, HIP, and Vulkan kernel compatibility
-- finite unsigned UE4M3 scale bytes
-- explicit integer-code-times-decoded-scale dequant math
-- reconstruction-MSE scale selection where low-bit coherency needs it
-- tensor-aware routing for low-bit coherency instead of applying one blunt type
-  everywhere
-- optional agent presets for JSON, tool calling, coding, and chat coherency
-- Dynamic Drafting for MTP/speculative models through per-request draft depth,
-  mode-aware JSON/tool/coding caps, backend/model scoped feedback, and accepted
-  draft token throughput learning
-
-The agent presets do not invent a separate dequant kernel. They use the same
-ROCmFPX math but protect the tensors that tend to break structured output:
-token/output embeddings, attention Q/K/V/O, selected FFN-down, and selected
-FFN-gate tensors.
-
-## Clone And Build
-
-```bash
-git clone https://github.com/charlie12345/ROCmFPX.git
-cd ROCmFPX
-```
-
-If you specifically want the experimental branch name:
-
-```bash
-git checkout experimental-rocmfpx-branch
-```
-
-Pick the build script for your machine:
-
-| Hardware | Build command | Output folder |
-|---|---|---|
-| Strix Halo / RDNA3.5 (`gfx1151`) | `env JOBS=16 scripts/build-strix-rocmfp4-mtp.sh` | `build-strix-rocmfp4/` |
-| RDNA2 / RX 6000 (`gfx1030` class) | `env JOBS=16 scripts/build-rdna2.sh` | `build-rdna2/` |
-| RDNA3 / RX 7000 (`gfx1100` class) | `env JOBS=16 scripts/build-rdna3.sh` | `build-rdna3/` |
-| RDNA4 / RX 9000 (`gfx1200` class) | `env JOBS=16 scripts/build-rdna4.sh` | `build-rdna4/` |
-| Vulkan fallback | use the Vulkan CMake path in `docs/BUILD-AMD-ARCHITECTURES.md` | custom |
-
-For Strix Halo, the common runtime environment is:
+### Configuración de entorno
 
 ```bash
 export HSA_OVERRIDE_GFX_VERSION=11.5.1
 export GGML_HIP_ENABLE_UNIFIED_MEMORY=1
 ```
 
-Key binaries after build:
+---
+
+## Clonar y Compilar
+
+### Requisitos
+
+- AMD ROCm toolkit (compatible con Strix Halo / gfx1151)
+- CMake 3.28+
+- Python 3.12+
+
+### Build para Strix Halo
+
+```bash
+git clone https://github.com/charlie12345/ROCmFPX.git
+cd ROCmFPX
+
+env JOBS=16 scripts/build-strix-rocmfp4-mtp.sh
+```
+
+Esto genera el directorio `build-strix-rocmfp4/` con todos los binarios.
+
+### Binarios principales
 
 ```text
-build-strix-rocmfp4/bin/llama-quantize
-build-strix-rocmfp4/bin/llama-cli
-build-strix-rocmfp4/bin/llama-server
-build-strix-rocmfp4/bin/llama-bench
-build-strix-rocmfp4/bin/test-backend-ops
+build-strix-rocmfp4/bin/llama-cli          # CLI de inferencia
+build-strix-rocmfp4/bin/llama-server       # Servidor OpenAI-compatible
+build-strix-rocmfp4/bin/radix-server       # Servidor RadixKV (Controllable Context)
+build-strix-rocmfp4/bin/llama-quantize    # Cuantización ROCmFPX
+build-strix-rocmfp4/bin/llama-bench       # Benchmarks
 ```
 
-For RDNA2/RDNA3/RDNA4 builds, use the same binary names under that build
-folder, for example `build-rdna3/bin/llama-quantize`.
+---
 
-For served MTP profiles and request-level draft overrides, see
-[`docs/ROCmFPX-SERVING.md`](docs/ROCmFPX-SERVING.md).
+## RadixKV — Uso del Servidor
 
-## Quantize Straight ROCmFPX Models
-
-Use BF16 or F16 GGUF sources. The wrapper keeps split GGUFs split by default.
-
-ROCmFP3:
+### Iniciar el servidor
 
 ```bash
-SRC=/path/to/model-BF16.gguf OUT=/path/to/model-Q3_0_ROCMFPX.gguf \
-  FORMAT=rocmfp3 PROFILE=straight scripts/quantize-rocmfpx-agent.sh
+# Usando el script de ejemplo:
+MODEL=/path/to/model.gguf \
+./scripts/run-radix-server-chadrock-35b.sh
+
+# O directamente:
+./build-strix-rocmfp4/bin/radix-server \
+  -m /path/to/model.gguf \
+  --host 127.0.0.1 \
+  --port 18190 \
+  -c 8192 \
+  -np 4 \
+  -ngl 999 \
+  --kv-fragment-size 64 \
+  --state-slots 16 \
+  --max-nodes 4096
 ```
 
-ROCmFP4:
+### Parámetros del servidor
+
+| Parámetro | Default | Descripción |
+|-----------|---------|-------------|
+| `-m, --model` | *(requerido)* | Path al modelo GGUF |
+| `--host` | `127.0.0.1` | Dirección de escucha |
+| `--port` | `18190` | Puerto |
+| `-c, --ctx-size` | `4096` | Tamaño de contexto por secuencia |
+| `-np, --parallel` | `4` | Máximo de decodes concurrentes |
+| `-ngl, --gpu-layers` | `auto` | Capas a offload a GPU |
+| `--kv-fragment-size` | `64` | Tokens por fragment (SPEC §4.3) |
+| `--kv-fragments` | derivado | Capacidad total del pool de fragments |
+| `--state-slots` | `16` | Máximo de checkpoints reanudables |
+| `--max-nodes` | `4096` | Máximo de nodos en el bosque |
+
+---
+
+## API HTTP — Dos Endpoints
+
+### `POST /message` — Prefill + Decode + Commit
+
+```
+POST /message?branch_id=N&commit=true&decode=true
+Content-Type: application/json
+
+{
+  "messages": [
+    { "role": "system", "content": "Eres un asistente de código." },
+    { "role": "user", "content": "¿Este código tiene bugs?" }
+  ],
+  "max_tokens": 256,
+  "temperature": 0.0,
+  "enable_thinking": true
+}
+```
+
+**Query Parameters:**
+
+| Parámetro | Default | Significado |
+|---|---|---|
+| `branch_id` | ninguno | Rama a continuar. Omitido = nueva raíz |
+| `decode` | `true` | Generar respuesta (`true`) o solo prefill (`false`) |
+| `commit` | `false` | Hacer permanente la rama (`true`) o temporal (`false`) |
+
+**Ejemplos de combinaciones:**
 
 ```bash
-SRC=/path/to/model-BF16.gguf OUT=/path/to/model-Q4_0_ROCMFP4.gguf \
-  FORMAT=rocmfp4 PROFILE=straight scripts/quantize-rocmfpx-agent.sh
+# Nueva conversación, generar y guardar:
+curl -sS -X POST "http://127.0.0.1:18190/message?commit=true&decode=true" \
+  -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"Hola"}]}'
+
+# Continuar desde rama 50, explorar (no guardar):
+curl -sS -X POST "http://127.0.0.1:18190/message?branch_id=50&decode=true" \
+  -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"¿Es seguro?"}]}'
+
+# Solo prefill (precalentar un prefijo):
+curl -sS -X POST "http://127.0.0.1:18190/message?branch_id=50&decode=false&commit=true" \
+  -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"tool","content":"<stdout del build>"}]}'
 ```
 
-ROCmFP6:
+### `POST /message/delete` — Borrado en Cascada
 
 ```bash
-SRC=/path/to/model-BF16.gguf OUT=/path/to/model-Q6_0_ROCMFPX.gguf \
-  FORMAT=rocmfp6 PROFILE=straight scripts/quantize-rocmfpx-agent.sh
+# Borrar una rama y su subárbol:
+curl -sS -X POST "http://127.0.0.1:18190/message/delete?branch_id=54"
+
+# Reset completo del cache:
+curl -sS -X POST "http://127.0.0.1:18190/message/delete"
 ```
 
-ROCmFP8:
+**Respuesta:**
+
+```json
+{
+  "deleted_branches": [54, 55, 56],
+  "freed_fragments": 12,
+  "freed_vram_bytes": 4294967296
+}
+```
+
+---
+
+## Scripts de Ejemplo
+
+### `radix-prompt.sh` — Enviar mensajes
+
+```bash
+# Nueva conversación (system prompt), guardarla y obtener branch_id:
+BID=$(./scripts/radix-prompt.sh --commit --role system --quiet "Eres un asistente...")
+
+# Continuar desde esa rama, pedir algo y guardar la respuesta:
+./scripts/radix-prompt.sh --commit --branch-id "$BID" --decode "Buscame el código de..."
+
+# Sin razonamiento (thinking desactivado):
+./scripts/radix-prompt.sh --commit --branch-id "$BID" --decode --no-think "Respondeme directo."
+
+# Exploración temporal (no guardar):
+./scripts/radix-prompt.sh --branch-id "$BID" --decode "¿Tiene bugs?"
+```
+
+**Opciones:**
+
+| Opción | Descripción |
+|---|---|
+| `--commit` | Confirma la rama (permanente, devuelve `branch_id`) |
+| `--branch-id ID` | Continúa desde esta rama |
+| `--decode` | Genera respuesta del modelo |
+| `--no-decode` | Solo prefill, no genera |
+| `--role ROLE` | `system` \| `user` \| `assistant` \| `tool` |
+| `--max-tokens N` | Límite de tokens |
+| `--temperature F` | Temperatura de sampling |
+| `--think` / `--no-think` | Razonamiento en voz alta |
+| `-q, --quiet` | Solo imprime el `branch_id` |
+
+### `radix-delete.sh` — Borrar ramas
+
+```bash
+# Borrar una rama y su subárbol:
+./scripts/radix-delete.sh --branch-id 54
+
+# Borrar TODO el cache (irreversible):
+./scripts/radix-delete.sh --all
+./scripts/radix-delete.sh --all -y   # sin pedir confirmación
+```
+
+### `run-radix-server-chadrock-35b.sh` — Iniciar servidor
+
+```bash
+MODEL=/path/to/model.gguf \
+HOST=0.0.0.0 \
+PORT=18190 \
+CTX_SIZE=8192 \
+PARALLEL=4 \
+NGL=999 \
+./scripts/run-radix-server-chadrock-35b.sh
+```
+
+**Variables de entorno:**
+
+| Variable | Default | Descripción |
+|---|---|---|
+| `MODEL` | path local | Modelo GGUF |
+| `HOST` | `0.0.0.0` | Dirección de escucha |
+| `PORT` | `18190` | Puerto |
+| `CTX_SIZE` | `8192` | Tamaño de contexto |
+| `PARALLEL` | `4` | Decodes concurrentes |
+| `NGL` | `999` | Capas a GPU |
+| `RADIX_HOST` | `127.0.0.1` | Host (usado por scripts CLI) |
+| `RADIX_PORT` | `18190` | Puerto (usado por scripts CLI) |
+
+---
+
+## Flujo de Trabajo Típico de un Harness
+
+```bash
+# 1. System prompt + contexto. Guardar como checkpoint.
+BID=$(./scripts/radix-prompt.sh --commit --role system --quiet "Eres un asistente...")
+# → branch_id: 50
+
+# 2. Exploración desechable (no guarda, KV se libera al terminar):
+./scripts/radix-prompt.sh --branch-id "$BID" --decode "¿Es seguro?"
+# → committed: false, KV liberado
+
+# 3. Guardar una respuesta útil:
+./scripts/radix-prompt.sh --commit --branch-id "$BID" --decode "¿Tiene bugs?"
+# → branch_id: 54
+
+# 4. Continuar desde la respuesta guardada:
+./scripts/radix-prompt.sh --commit --branch-id 54 --decode "Corrige el bug"
+# → branch_id: 56
+
+# 5. Limpieza del subárbol:
+./scripts/radix-delete.sh --branch-id 54
+
+# 6. Reset completo entre sesiones:
+./scripts/radix-delete.sh --all -y
+```
+
+---
+
+## Conceptos Técnicos Detallados
+
+### Radix Attention — Fragmentación del KV Cache
+
+El KV cache se divide en **fragments** no contiguos, cada uno con `FRAGMENT_SIZE` tokens (default: 64). Un *bosque radix* organiza los checkpoints como nodos, donde cada nodo referencia una lista de fragments.
+
+La atención se reconstruye mediante **gather por bloque**:
+
+```
+fragment_chain(53) →
+    [f0..f7]     (Root — system prompt)
+  + [f8..f10]    (node 50 — código Python)
+  + [f20..f21]   (node 53 — prompt + respuesta parcial)
+```
+
+Cada fragment se lee como un bloque contiguo, saturando la transacción HBM de ROCm y alineándose al tile de flash-attention (`Bc = 64`).
+
+### Page Attention — Pool de Fragments
+
+Un **pool global** de fragments se asigna dinámicamente:
+
+- **`alloc(n_tokens)`** toma fragments del pool libre conforme se necesitan
+- **`delete_branch()`** devuelve todos los fragments de una rama (y sus descendientes) al pool
+- **Sin compactación:** los fragments no se mueven tras confirmar, para no romper la reanudación desde ramas arbitrarias
+- **Padding en cola:** el último fragment de cada nodo puede quedar parcialmente lleno; las posiciones de padding se enmascaran con `-inf` en la atención
+
+### State Store — Estado Recurrente por Checkpoint
+
+Para modelos híbridos (atención completa + capas recurrentes como Gated DeltaNet), el estado recurrente se gestiona en un **almacén separado**:
+
+- Cada slot contiene el snapshot **exacto** del estado recurrente de un checkpoint
+- `save(slot, ctx, seq_id)` — snapshotea el estado GDN+conv1d
+- `load(slot, ctx, dest_seq_id)` — restaura el estado antes de decodificar
+- Solo los checkpoints confirmados (`commit=true`) consumen un slot
+- El número máximo se acota con `--state-slots`
+
+### Scheduler Cooperativo
+
+Prioridades de tareas (mayor = más prioridad):
+
+| Prioridad | Tipo | Descripción |
+|-----------|------|-------------|
+| 1000 | CANCEL | Borrar ramas (alta prioridad) |
+| 500 | COMMIT | Confirmar ramas temporales |
+| 100 | PREFILL | Prefill de prompts nuevos (uno a la vez) |
+| 10 | DECODE | Generar un token por decode activo |
+
+El loop cooperativo (`step()`):
+
+1. Procesa cancelaciones
+2. Procesa confirmaciones
+3. Ejecuta **exactamente un** prefill
+4. Genera **un token** de cada decode activo
+5. Cierra decodes completos (commit o descarte)
+
+---
+
+## Cuantización ROCmFPX
+
+### Straight (general)
 
 ```bash
 SRC=/path/to/model-BF16.gguf OUT=/path/to/model-Q8_0_ROCMFPX.gguf \
-  FORMAT=rocmfp8 PROFILE=straight scripts/quantize-rocmfpx-agent.sh
+  FORMAT=rocmfp8 PROFILE=straight \
+  scripts/quantize-rocmfpx-agent.sh
 ```
 
-You can also call `llama-quantize` directly:
-
-```bash
-build-strix-rocmfp4/bin/llama-quantize source.gguf out-q3.gguf Q3_0_ROCMFPX
-build-strix-rocmfp4/bin/llama-quantize source.gguf out-q4.gguf Q4_0_ROCMFP4
-build-strix-rocmfp4/bin/llama-quantize source.gguf out-q6.gguf Q6_0_ROCMFPX
-build-strix-rocmfp4/bin/llama-quantize source.gguf out-q8.gguf Q8_0_ROCMFPX
-```
-
-For low-bit ROCmFPX quants, pass an imatrix when you have one:
-
-```bash
-IMATRIX=/path/to/imatrix.gguf \
-SRC=/path/to/model-BF16.gguf OUT=/path/to/model-Q3_0_ROCMFPX.gguf \
-  FORMAT=rocmfp3 PROFILE=straight scripts/quantize-rocmfpx-agent.sh
-```
-
-The wrapper forwards `IMATRIX` to `llama-quantize --imatrix`. ROCmFP3,
-ROCmFP6, and ROCmFP8 use imatrix-weighted scale search; ROCmFP4 has its own
-imatrix path.
-
-## Quantize Agent ROCmFPX Models
-
-Use agent mode when the model will be used for Hermes/OpenClaw-style workflows,
-tool calling, JSON output, coding, or chat agents.
-
-ROCmFP3 Agent:
-
-```bash
-SRC=/path/to/model-BF16.gguf OUT=/path/to/model-Q3_0_ROCMFPX_AGENT.gguf \
-  FORMAT=rocmfp3 PROFILE=agent scripts/quantize-rocmfpx-agent.sh
-```
-
-ROCmFP6 Agent:
-
-```bash
-SRC=/path/to/model-BF16.gguf OUT=/path/to/model-Q6_0_ROCMFPX_AGENT.gguf \
-  FORMAT=rocmfp6 PROFILE=agent scripts/quantize-rocmfpx-agent.sh
-```
-
-ROCmFP8 Agent:
+### Agent (tensores protegidos)
 
 ```bash
 SRC=/path/to/model-BF16.gguf OUT=/path/to/model-Q8_0_ROCMFPX_AGENT.gguf \
-  FORMAT=rocmfp8 PROFILE=agent scripts/quantize-rocmfpx-agent.sh
+  FORMAT=rocmfp8 PROFILE=agent \
+  scripts/quantize-rocmfpx-agent.sh
 ```
 
-ROCmFP4 Agent:
+### Preset directo con llama-quantize
 
 ```bash
-SRC=/path/to/model-BF16.gguf OUT=/path/to/model-Q4_0_ROCMFP4_COHERENT_AGENT.gguf \
-  FORMAT=rocmfp4 PROFILE=agent scripts/quantize-rocmfpx-agent.sh
+build-strix-rocmfp4/bin/llama-quantize source.gguf out.gguf Q8_0_ROCMFPX_AGENT
 ```
 
-The wrapper maps `FORMAT` and `PROFILE` like this:
-
-| FORMAT | PROFILE | Preset |
-|---|---|---|
-| `rocmfp3` | `straight` | `Q3_0_ROCMFPX` |
-| `rocmfp3` | `agent` | `Q3_0_ROCMFPX_AGENT` |
-| `rocmfp4` | `straight` | `Q4_0_ROCMFP4` |
-| `rocmfp4` | `agent` | `Q4_0_ROCMFP4_COHERENT` |
-| `rocmfp6` | `straight` | `Q6_0_ROCMFPX` |
-| `rocmfp6` | `agent` | `Q6_0_ROCMFPX_AGENT` |
-| `rocmfp8` | `straight` | `Q8_0_ROCMFPX` |
-| `rocmfp8` | `agent` | `Q8_0_ROCMFPX_AGENT` |
-
-## What The Agent Preset Protects
-
-The agent profile is a tensor-routing choice. It keeps the ROCmFPX block
-formats but spends more bits on tensors that affect structured behavior:
-
-- token and output embeddings
-- attention Q/K/V/O tensors
-- selected FFN-down tensors
-- selective FFN-gate tensors
-- bulk FFN-up tensors stay on the family quant where possible
-
-This is why agent quants are slightly larger than straight quants. The goal is
-to preserve JSON shape, tool-call shape, coding behavior, and chat coherency
-without forcing the whole model to a generic high-bit quant.
-
-## Run A Quantized Model
-
-Simple ROCm run:
+### K/V Cache Quantization
 
 ```bash
-build-strix-rocmfp4/bin/llama-cli \
-  -m /path/to/model-Q8_0_ROCMFPX_AGENT.gguf \
-  -dev ROCm0 \
-  -ngl 999 \
-  -fa on \
-  -c 8192 \
-  -b 512 \
-  -ub 512 \
-  --jinja
-```
-
-OpenAI-compatible server:
-
-```bash
-build-strix-rocmfp4/bin/llama-server \
-  -m /path/to/model-Q8_0_ROCMFPX_AGENT.gguf \
-  --host 127.0.0.1 \
-  --port 8138 \
-  -dev ROCm0 \
-  -ngl 999 \
-  -fa on \
-  -c 8192 \
-  -b 512 \
-  -ub 512 \
-  --jinja \
-  --reasoning off
-```
-
-## K/V Cache Rule
-
-ROCmFPX model quants and K/V cache types are separate runtime controls.
-
-The current guard promotes `-ctk q3_0_rocmfpx` to `q6_0_rocmfpx` because fp3 K
-cache was below the observed tool-call and agent coherency floor. `q3_0_rocmfpx`
-can still be used for V cache.
-
-TurboQuant K/V cache support is already built into this tree as the `turbo3`
-and `turbo4` runtime cache types, including CPU reference tests plus ROCm/HIP
-and Vulkan paths. TurboQuant is not a ROCmFPX model-weight quant; use it with
-`-ctk` and `-ctv` at runtime.
-
-The recommended safe TurboQuant+ style policy is asymmetric K/V:
-
-```bash
-build-strix-rocmfp4/bin/llama-server \
-  -m /path/to/model-Q6_0_ROCMFPX_AGENT.gguf \
-  -dev Vulkan0 \
-  -ngl 999 \
-  -fa on \
+# Asimétrica: K en q8_0, V en turbo4
+./build-strix-rocmfp4/bin/llama-server \
+  -m model.gguf \
   -ctk q8_0 \
-  -ctv turbo4 \
-  --jinja
-```
+  -ctv turbo4
 
-For the ROCmFPX MTP server wrapper, use the preset script:
-
-```bash
-MODEL=/path/to/model-Q6_0_ROCMFPX_AGENT.gguf \
-DEVICE=Vulkan0 \
-scripts/run-rocmfpx-turboquant-asym-server.sh
-```
-
-This keeps K cache at `q8_0`, where attention quality and tool calls are more
-sensitive, and uses `turbo4` for V cache, where compression is usually cheaper.
-You can still run symmetric TurboQuant for sweeps with `-ctk turbo3 -ctv turbo3`
-or `-ctk turbo4 -ctv turbo4`, but do not treat those as the default agentic
-serving profile.
-
-For symmetric TurboQuant experiments, first/last-layer K protection is available
-as an opt-in compatibility knob:
-
-```bash
-LLAMA_KV_TURBO_BOUNDARY_LAYERS=2 \
-build-strix-rocmfp4/bin/llama-server \
-  -m /path/to/model.gguf \
+# TurboQuant simétrico
+./build-strix-rocmfp4/bin/llama-server \
+  -m model.gguf \
   -ctk turbo4 \
   -ctv turbo4
 ```
 
-With that flag, the first and last two model layers use `q8_0` for K cache
-while the middle layers use the requested TurboQuant type. V boundary protection
-is off by default; enable it only for experiments with
-`LLAMA_KV_TURBO_BOUNDARY_V=1`.
+---
 
-Do not import the Python `turboquant_plus` research package into this C/C++ tree
-as-is. The low-risk production findings are the asymmetric K/V policy and
-documentation. QJL and turbo2 are intentionally not enabled here, and block-size
-128 would require a GGML block-layout change and compatibility work.
+## K/V Cache Rule
 
-## Test Agent Behavior
+ROCmFPX model quants y K/V cache types son controles de runtime separados:
 
-The agentic smoke harness checks chat, coding, JSON, tool-call JSON, coherency,
-and streaming. It also refuses to start when ROCm reports an active KFD process,
-so each run starts after VRAM/process cleanup.
+- `q3_0_rocmfpx` para K cache puede estar por debajo del piso de coherencia para tool calls; se promueve a `q6_0_rocmfpx`
+- `q3_0_rocmfpx` aún puede usarse para V cache
+- TurboQuant (`turbo3`, `turbo4`) es cuantización del KV cache, no de pesos; se usa con `-ctk` y `-ctv`
+
+La política asimétrica recomendada:
 
 ```bash
-MODEL=/path/to/model-Q8_0_ROCMFPX_AGENT.gguf \
-BACKEND=ROCm0 \
-ALIAS=rocmfpx-agent \
-OUT_DIR=/tmp/rocmfpx-agentic-smoke \
-scripts/check-rocmfpx-agentic-smoke.sh
+# K en q8_0 (sensible a calidad), V en turbo4 (compresión más barata)
+-ctk q8_0 -ctv turbo4
 ```
 
-## Local Reference Results
+---
 
-Current Strix Halo local reference points:
+## Estructura del Proyecto
 
-| Model | Size / BPW | Result |
-|---|---:|---|
-| ROCmFP8 Agent from BF16 | `31,568.94 MiB / 8.39 BPW` | agentic smoke pass |
-| ROCmFP4 Agent from BF16 | `17,136.79 MiB / 4.55 BPW` | agentic smoke pass |
-| BF16 baseline | source | agentic smoke pass |
-
-ROCmFP4 Agent benchmark on ROCm0:
-
-```text
-pp512: 650.63 t/s
-tg128: 76.55 t/s
+```
+ROCmFPX-Agent3/
+├── radivkv/                          # RadixKV — Controllable Context Attention
+│   ├── radix_forest.h/.cpp           # Bosque radix: nodos, ramas, fragments
+│   ├── radix_cache.h/.cpp            # Integración KV + forest + state_store
+│   ├── radix_scheduler.h/.cpp        # Scheduler cooperativo con prioridades
+│   ├── state_store.h/.cpp            # Pool de slots para estado recurrente
+│   ├── http/
+│   │   ├── radix_http.h/.cpp         # Servidor HTTP mínimo (2 endpoints)
+│   └── server/
+│       └── radix_server.cpp          # Punto de entrada CLI
+├── ggml/                             # GGML — Kernels ROCm + Vulkan
+│   ├── rocmfpx/                      # ROCmFP3/6/8 reference formats
+│   ├── rocmfp4/                      # ROCmFP4 reference path
+│   └── src/ggml-vulkan/              # Vulkan compute shaders
+├── src/                              # llama.cpp — Motor de inferencia
+│   ├── llama-kv-cache.h/.cpp         # KV cache con soporte fragmentado
+│   └── models/                       # Soporte de modelos (RWKV, etc.)
+├── scripts/
+│   ├── build-strix-rocmfp4-mtp.sh    # Build para Strix Halo
+│   ├── run-radix-server-chadrock-35b.sh  # Iniciar RadixKV
+│   ├── radix-prompt.sh               # Enviar mensajes (POST /message)
+│   ├── radix-delete.sh               # Borrar ramas (POST /message/delete)
+│   ├── radix-cli-lib.sh              # Funciones compartidas CLI
+│   └── quantize-rocmfpx-agent.sh     # Cuantización ROCmFPX
+├── tests/
+│   ├── test-radix-forest.cpp         # Tests del bosque radix
+│   ├── test-radix-scheduler.cpp      # Tests del scheduler
+│   ├── test-radix-http.cpp           # Tests del HTTP layer
+│   └── test-radix-server-e2e.cpp     # Tests end-to-end
+├── docs/
+│   ├── radix-api.md                  # Documentación de la API RadixKV
+│   └── ...
+├── SPEC.md                           # Especificación completa del sistema
+├── README.md                         # Este archivo
+└── AGENTS.md                         # Políticas de contribución
 ```
 
-## Code Layout
+---
 
-- `ggml/rocmfpx/` - ROCmFP3/ROCmFP6/ROCmFP8 reference formats
-- `ggml/rocmfp4/` - ROCmFP4 reference path this family inherits from
-- `scripts/quantize-rocmfpx-agent.sh` - simple straight-vs-agent quant wrapper
-- `scripts/check-rocmfpx-agentic-smoke.sh` - OpenAI-compatible agent smoke test
-- `docs/ROCmFPX-HANDOFF.md` - detailed handoff for reviewers and other agents
-- `docs/ROCmFPX-EXPERIMENT.md` - experiment history, routing notes, and gates
-- `docs/BUILD-AMD-ARCHITECTURES.md` - RDNA2/RDNA3/RDNA4/Strix build details
+## Licencia y Créditos
 
-## License
+Este proyecto se basa en **llama.cpp** y mantiene la licencia MIT upstream. Ver `LICENSE` y `THIRD_PARTY_NOTICES.md`.
 
-This repository is based on `llama.cpp` and keeps the upstream MIT license. See
-`LICENSE` for details. Bundled third-party notices are listed in
-`THIRD_PARTY_NOTICES.md`.
+**ROCmFP4 y ROCmFPX:** trabajo experimental impulsado por `charlie12345` / `caf`, con asistencia de código y revisión de Codex, Grok, Gemini y Composer 2.5.
+
+**Contribuidores adicionales ROCmFPX:**
+- `ciru-ai`: ROCmFPX FP3 Vulkan matvec/dequant speed path
+- `PlunderStruck` / Aydan S.: TurboQuant K/V-cache quantization
+
+---
+
+## Referencias
+
+- **SPEC.md** — Especificación completa del sistema RadixKV (bosque radix, fragments, state_store, scheduler, API)
+- **docs/radix-api.md** — Documentación de uso de la API RadixKV con ejemplos
+- **AGENTS.md** — Políticas de contribución y uso de IA
