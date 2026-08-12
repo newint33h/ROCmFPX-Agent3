@@ -257,3 +257,37 @@ byte 2: v2[5:4] | v3[5:0]<<2
 *(Repeat per file. Keep entries factual. Do not remove or rewrite earlier sessions.)*
 
 -->
+
+## Session 006 — 2026-08-11
+
+**Scope:** Soporte de `tools` en `radix-server` (POST /message) y en los scripts helpers.
+
+### `radixkv/http/radix_http.cpp`
+
+| Fix | Line(s) | Detail |
+|-----|---------|--------|
+| Tools en `apply_chat_template_and_tokenize` | 42-70 | La función ahora recibe `tools`, `tool_choice` y `parallel_tool_calls` y los rellena en `common_chat_templates_inputs` (`common_chat_tools_parse_oaicompat`, `common_chat_tool_choice_parse_oaicompat`), espejando llama-server (`server-common.cpp:918-921,1036-1041`). |
+| Parseo de tools en `handle_message` | 175-190 | Extrae `tools`, `tool_choice` del body; `parallel_tool_calls` por defecto usa la capacidad real del template (`common_chat_templates_get_caps`), como llama-server. Envuelto en el mismo try/catch 400 existente. |
+
+Nota: radix-server no parsea el output del modelo; un `tool_calls` del assistant llega verbatim en `message.content` (igual que `<think>`). El round-trip lo hace el cliente con `role: "tool"`.
+
+### `scripts/radix-cli-lib.sh`
+
+| Fix | Detail |
+|-----|--------|
+| `radix_build_message_body` | Ahora acepta `tools` (JSON array, parseado con `json.loads`), `tool_choice` y `parallel_tool_calls` como argumentos posicionales 6-8. Solo se incluyen en el body si vienen provistos. |
+
+### `scripts/radix-prompt.sh`
+
+| Fix | Detail |
+|-----|--------|
+| Flags `--tools` (JSON o `@archivo`), `--tool-choice`, `--parallel-tool-calls` | Parseados y pasados a `radix_build_message_body`. Help actualizado. |
+
+### `SPEC.md`
+
+| Fix | Detail |
+|-----|--------|
+| §6.1 | Body de ejemplo y tabla de parámetros actualizados con `tools`, `tool_choice`, `parallel_tool_calls`. |
+| §6.1.2 (nuevo) | Subsección Tools/Funciones: semántica, limitación (output verbatim, round-trip con `role:tool`) y ejemplos CLI. |
+| §6.1, §8.5 | Firmas de `radix_build_message_body` y ejemplo JSON actualizados. |
+

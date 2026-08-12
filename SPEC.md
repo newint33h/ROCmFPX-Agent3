@@ -464,7 +464,7 @@ Solo **dos** endpoints. El formateo de `messages` usa la plantilla de chat del m
 
 > **CLI helpers** (ver `scripts/radix-cli-lib.sh`):
 > - `radix_post <path-con-query> [body-json]` — Hace POST a `http://${RADIX_HOST}:${RADIX_PORT}${path}`. Si status 2xx imprime el body en stdout; si no, imprime error en stderr y retorna 1.
-> - `radix_build_message_body <role> <content> [max_tokens] [temperature] [enable_thinking]` — Construye el JSON del body: `{"messages":[{"role":role,"content":content}], ...}`.
+> - `radix_build_message_body <role> <content> [max_tokens] [temperature] [enable_thinking] [tools] [tool_choice] [parallel_tool_calls]` — Construye el JSON del body: `{"messages":[{"role":role,"content":content}], ...}`.
 
 ### 6.1 `POST /message` — prefill + decode + commit
 
@@ -478,7 +478,22 @@ Content-Type: application/json
   ],
   "max_tokens": 256,      // opcional (default: sin límite hasta EOS)
   "temperature": 0.0,     // opcional (default 0.0, ver §10.1)
-  "enable_thinking": true  // opcional (default: no incluido; ver §6.1.1)
+  "enable_thinking": true,  // opcional (default: no incluido; ver §6.1.1)
+  "tools": [               // opcional (ver §6.1.2)
+    {
+      "type": "function",
+      "function": {
+        "name": "get_time",
+        "description": "Obtener la hora actual",
+        "parameters": {
+          "type": "object",
+          "properties": { "tz": { "type": "string" } }
+        }
+      }
+    }
+  ],
+  "tool_choice": "auto",   // opcional: auto|none|required (default: auto)
+  "parallel_tool_calls": true  // opcional; default: capacidad del template
 }
 ```
 
@@ -499,6 +514,30 @@ El campo `enable_thinking` en el body controla si el modelo produce razonamiento
 | `--think` | `true` |
 | `--no-think` | `false` |
 | (ninguno) | no incluido en el body (usa default del server) |
+
+#### 6.1.2 Tools / Funciones
+
+Los campos `tools`, `tool_choice` y `parallel_tool_calls` del body se pasan al chat template (Jinja) exactamente igual que en llama-server (`tools/server/server-common.cpp:918-921,1036-1041`), para que el prompt le diga al modelo qué funciones puede invocar:
+
+- `tools` — array en formato OpenAI (`{"type":"function","function":{...}}`). Se parsea con `common_chat_tools_parse_oaicompat`; un `tool_calls` de un mensaje `assistant` previo ya lo entiende `common_chat_msgs_parse_oaicompat`.
+- `tool_choice` — `auto` (default) | `none` | `required`.
+- `parallel_tool_calls` — `bool`; si se omite, usa la capacidad real del template (`common_chat_templates_get_caps`), como llama-server.
+
+> **Limitación (misma que con `enable_thinking`):** radix-server **no parsea el output** del modelo. Si el modelo decide llamar una herramienta, el `assistant` message que produce (con `tool_calls`) llega **verbatim** en `message.content`, igual que el `<think>...</think>`. El round-trip es responsabilidad del cliente: enviar el resultado de la herramienta como un mensaje `role:"tool"` (ver ejemplo de `--role tool` abajo) y pedir el turno siguiente.
+
+```bash
+# Definir herramientas y forzar su uso:
+./scripts/radix-prompt.sh --commit --decode \
+  --tools '[{"type":"function","function":{"name":"get_time","description":"Obtener la hora","parameters":{"type":"object","properties":{"tz":{"type":"string"}}}}}]' \
+  --tool-choice required --parallel-tool-calls true \
+  "¿Qué hora es en Buenos Aires?"
+
+# Desde archivo (para schemas largos):
+./scripts/radix-prompt.sh --decode --tools @/ruta/tools.json "consulta la libreria"
+
+# Inyectar el resultado de una herramienta como role:tool y continuar:
+./scripts/radix-prompt.sh --commit --branch-id "$BID" --role tool --no-decode "<stdout del tool>"
+```
 
 **Respuesta (con `decode=true`):**
 
@@ -558,10 +597,13 @@ BID=$(./scripts/radix-prompt.sh --commit --role system --quiet "Eres un asistent
 
 | Campo | Tipo | Default | Descripción |
 |-------|------|---------|-------------|
-| `messages` | array | (requerido) | Lista de `{role, content}`. Roles: `system`, `user`, `assistant`, `tool`. |
+| `messages` | array | (requerido) | Lista de `{role, content}`. Roles: `system`, `user`, `assistant`, `tool`. Los mensajes `assistant` pueden traer `tool_calls`. |
 | `max_tokens` | int | sin límite | Límite de tokens a generar. |
 | `temperature` | float | 0.0 | Temperatura de sampling. |
 | `enable_thinking` | bool | no incluido | Habilita/desactiva el razonamiento/thinking del modelo. |
+| `tools` | array | ausente | Herramientas disponibles (formato OpenAI, ver §6.1.2). |
+| `tool_choice` | string | `auto` | `auto` \| `none` \| `required`. |
+| `parallel_tool_calls` | bool | capacidad del template | Permite llamadas a herramientas en paralelo. |
 
 ### 6.2 `POST /message/delete` — borrado en cascada
 
@@ -817,16 +859,19 @@ Hace POST a `http://${RADIX_HOST}:${RADIX_PORT}${path}`.
 
 Variables de entorno: `RADIX_HOST` (default `127.0.0.1`), `RADIX_PORT` (default `18190`).
 
-#### `radix_build_message_body <role> <content> [max_tokens] [temperature] [enable_thinking]`
+#### `radix_build_message_body <role> <content> [max_tokens] [temperature] [enable_thinking] [tools] [tool_choice] [parallel_tool_calls]`
 
 Construye el JSON del body para `POST /message`:
 
 ```json
 {
   "messages": [{ "role": "<role>", "content": "<content>" }],
-  "max_tokens": <N>,           // solo si se provee
-  "temperature": <F>,          // solo si se provee
-  "enable_thinking": <bool>    // solo si se provee (true/false)
+  "max_tokens": <N>,            // solo si se provee
+  "temperature": <F>,           // solo si se provee
+  "enable_thinking": <bool>,    // solo si se provee (true/false)
+  "tools": <json>,              // solo si se provee (array OpenAI; se parsea con json.loads)
+  "tool_choice": "<auto|none|required>",  // solo si se provee
+  "parallel_tool_calls": <bool> // solo si se provee (true/false)
 }
 ```
 

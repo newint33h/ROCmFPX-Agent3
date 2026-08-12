@@ -30,14 +30,27 @@ using json = nlohmann::ordered_json;
 // --reasoning-format) or reasoning token budget (--reasoning-budget) yet:
 // this server never parses the generated text at all, it's returned verbatim
 // (including any <think>...</think> the model produces) in `message.content`.
+//
+// tools/tool_choice/parallel_tool_calls follow llama-server's oaicompat parse
+// (tools/server/server-common.cpp:918-921, :1036-1041): the tool schemas are
+// fed to the chat template so the prompt tells the model what's callable, but
+// -- like thinking -- the server never parses the output, so a model-issued
+// assistant `tool_calls` comes back verbatim inside `message.content` and the
+// caller is responsible for the tool-result round-trip (POST /message with a
+// `role: "tool"` message, SPEC.md §6.1). `common_chat_msgs_parse_oaicompat`
+// already understands `tool_calls` in incoming assistant messages.
 static std::vector<llama_token> apply_chat_template_and_tokenize(
         const common_chat_templates * tmpls, const llama_model * model,
-        const json & messages, bool add_generation_prompt, bool enable_thinking) {
+        const json & messages, bool add_generation_prompt, bool enable_thinking,
+        const json & tools, const std::string & tool_choice, bool parallel_tool_calls) {
     common_chat_templates_inputs inputs;
-    inputs.messages           = common_chat_msgs_parse_oaicompat(messages);
-    inputs.use_jinja          = true;
+    inputs.messages             = common_chat_msgs_parse_oaicompat(messages);
+    inputs.tools                = common_chat_tools_parse_oaicompat(tools);
+    inputs.tool_choice          = common_chat_tool_choice_parse_oaicompat(tool_choice);
+    inputs.parallel_tool_calls  = parallel_tool_calls;
+    inputs.use_jinja            = true;
     inputs.add_generation_prompt = add_generation_prompt;
-    inputs.enable_thinking    = enable_thinking;
+    inputs.enable_thinking      = enable_thinking;
 
     const common_chat_params params = common_chat_templates_apply(tmpls, inputs);
 
@@ -133,7 +146,7 @@ void radix_http_server::stop() {
     }
 }
 
-// POST /message?branch_id=N&commit=true&decode=true, body: {messages, max_tokens, temperature} (SPEC §6.1)
+// POST /message?branch_id=N&commit=true&decode=true, body: {messages, max_tokens, temperature, tools, tool_choice, parallel_tool_calls} (SPEC §6.1)
 void radix_http_server::handle_message(const httplib::Request & req, httplib::Response & res) {
     int32_t parent_id = -1;
     if (!parse_branch_id_param(req, parent_id)) {
@@ -161,7 +174,16 @@ void radix_http_server::handle_message(const httplib::Request & req, httplib::Re
 
     std::vector<llama_token> prompt_tokens;
     try {
-        prompt_tokens = apply_chat_template_and_tokenize(tmpls_.get(), model_, body["messages"], decode, enable_thinking);
+        // Tools (SPEC §6.1, §8.4): parsed OpenAI-compat like llama-server. The
+        // default for parallel_tool_calls is the template's real capability
+        // (common_chat_templates_get_caps), mirroring server-common.cpp:1041.
+        const json tools = body.value("tools", json());
+        const std::string tool_choice = body.value("tool_choice", std::string("auto"));
+        auto caps = common_chat_templates_get_caps(tmpls_.get());
+        const bool parallel_tool_calls = body.value("parallel_tool_calls", caps["supports_parallel_tool_calls"]);
+
+        prompt_tokens = apply_chat_template_and_tokenize(tmpls_.get(), model_, body["messages"], decode,
+                                                         enable_thinking, tools, tool_choice, parallel_tool_calls);
     } catch (const std::exception & e) {
         set_json_error(res, 400, std::string("failed to apply chat template: ") + e.what());
         return;

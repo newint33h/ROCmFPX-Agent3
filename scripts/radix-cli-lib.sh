@@ -45,11 +45,13 @@ radix_post() {
     echo "$content"
 }
 
-# radix_build_message_body <role> <content> [max_tokens] [temperature] [enable_thinking: true|false|""]
+# radix_build_message_body <role> <content> [max_tokens] [temperature] [enable_thinking: true|false|""] [tools: json|""] [tool_choice: auto|none|required|""] [parallel_tool_calls: true|false|""]
+# tools recibe un array JSON de herramientas (formato OpenAI, ver SPEC.md §6.1)
+# tal cual; se parsea con json.loads para preservar el anidamiento.
 radix_build_message_body() {
     python3 -c '
 import json, sys
-role, content, max_tokens, temperature, enable_thinking = sys.argv[1:6]
+role, content, max_tokens, temperature, enable_thinking, tools, tool_choice, parallel_tool_calls = sys.argv[1:9]
 body = {"messages": [{"role": role, "content": content}]}
 if max_tokens:
     body["max_tokens"] = int(max_tokens)
@@ -57,6 +59,12 @@ if temperature:
     body["temperature"] = float(temperature)
 if enable_thinking:
     body["enable_thinking"] = enable_thinking == "true"
+if tools:
+    body["tools"] = json.loads(tools)
+if tool_choice:
+    body["tool_choice"] = tool_choice
+if parallel_tool_calls:
+    body["parallel_tool_calls"] = parallel_tool_calls == "true"
 print(json.dumps(body))
-' "$1" "$2" "${3:-}" "${4:-}" "${5:-}"
+' "$1" "$2" "${3:-}" "${4:-}" "${5:-}" "${6:-}" "${7:-}" "${8:-}"
 }

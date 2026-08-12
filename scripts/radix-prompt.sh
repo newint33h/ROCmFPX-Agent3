@@ -26,6 +26,9 @@ role="user"
 max_tokens=""
 temperature=""
 enable_thinking=""
+tools=""
+tool_choice=""
+parallel_tool_calls=""
 quiet=false
 
 usage() {
@@ -42,6 +45,10 @@ Opciones:
   --temperature F      Temperatura de sampling (default del server: 0.0)
   --think              Habilita el razonamiento/thinking del modelo (<think>...</think>)
   --no-think           Desactiva el razonamiento del modelo (equivalente a --reasoning off)
+  --tools JSON|@FILE   Array de herramientas (formato OpenAI, ver SPEC.md §6.1).
+                       @FILE lee el JSON desde un archivo.
+  --tool-choice C      auto|none|required (default: auto)
+  --parallel-tool-calls B  true|false; si se omite usa la capacidad del template
   -q, --quiet          Imprime solo el branch_id (vacío si no se confirmó)
   -h, --help           Muestra esta ayuda
 
@@ -92,6 +99,21 @@ while [[ $# -gt 0 ]]; do
             enable_thinking=false
             shift
             ;;
+        --tools)
+            [[ $# -ge 2 ]] || { echo "error: --tools requiere un valor" >&2; exit 1; }
+            tools="$2"
+            shift 2
+            ;;
+        --tool-choice)
+            [[ $# -ge 2 ]] || { echo "error: --tool-choice requiere un valor" >&2; exit 1; }
+            tool_choice="$2"
+            shift 2
+            ;;
+        --parallel-tool-calls)
+            [[ $# -ge 2 ]] || { echo "error: --parallel-tool-calls requiere un valor" >&2; exit 1; }
+            parallel_tool_calls="$2"
+            shift 2
+            ;;
         -q|--quiet)
             quiet=true
             shift
@@ -122,12 +144,17 @@ if [[ $# -lt 1 ]]; then
 fi
 message="$1"
 
+# --tools @FILE: leer el JSON de herramientas desde un archivo.
+if [[ "$tools" == @* ]]; then
+    tools="$(cat "${tools#@}")"
+fi
+
 query="commit=${commit}&decode=${decode}"
 if [[ -n "$branch_id" ]]; then
     query="branch_id=${branch_id}&${query}"
 fi
 
-body="$(radix_build_message_body "$role" "$message" "$max_tokens" "$temperature" "$enable_thinking")"
+body="$(radix_build_message_body "$role" "$message" "$max_tokens" "$temperature" "$enable_thinking" "$tools" "$tool_choice" "$parallel_tool_calls")"
 
 echo "[radix-prompt] Sending request at $(date +%s%N)" >&2
 response="$(radix_post "/message?${query}" "$body")"
